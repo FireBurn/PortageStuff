@@ -1,0 +1,30 @@
+gamescope: use atomic_shared_ptr for the Wayland selection
+
+libc++ has no std::atomic<std::shared_ptr<T>>. Use the atomic_shared_ptr
+wrapper and give its fallback an exchange().
+
+--- a/src/atomic_shared_ptr.h
++++ b/src/atomic_shared_ptr.h
+@@ -26,6 +26,11 @@
+ 		return std::atomic_load( &m_p );
+ 	}
+ 
++	std::shared_ptr<T> exchange( std::shared_ptr<T> p, std::memory_order = std::memory_order_seq_cst )
++	{
++		return std::atomic_exchange( &m_p, std::move( p ) );
++	}
++
+ 	operator std::shared_ptr<T>() const { return load(); }
+ 
+ 	atomic_shared_ptr &operator=( std::nullptr_t )
+--- a/src/steamcompmgr.cpp
++++ b/src/steamcompmgr.cpp
+@@ -6870,7 +6870,7 @@
+ }
+ 
+ // Text a Wayland client copied that the steamcompmgr thread has yet to apply.
+-static std::atomic<std::shared_ptr<std::string>> s_pWaylandSelection;
++static atomic_shared_ptr<std::string> s_pWaylandSelection;
+ 
+ void gamescope_set_selection(std::string contents, GamescopeSelection eSelection)
+ {
