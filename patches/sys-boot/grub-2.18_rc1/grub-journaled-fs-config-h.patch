@@ -1,0 +1,17 @@
+Include config.h first in the Linux journaled_fs.c
+
+On a libc other than glibc, gnulib's fcntl.h pulls in its unistd.h,
+which stops with "Please include config.h first." Every other file in
+grub-core/osdep includes config.h before system headers.
+
+--- a/grub-core/osdep/linux/journaled_fs.c	2026-12-09 02:28:10.605204266 +0000
++++ b/grub-core/osdep/linux/journaled_fs.c	2026-12-09 02:28:10.607591901 +0000
+@@ -16,6 +16,8 @@
+  *  along with GRUB.  If not, see <http://www.gnu.org/licenses/>.
+  */
+ 
++#include <config.h>
++
+ #include <fcntl.h>
+ #include <linux/fs.h>
+ #include <sys/ioctl.h>
