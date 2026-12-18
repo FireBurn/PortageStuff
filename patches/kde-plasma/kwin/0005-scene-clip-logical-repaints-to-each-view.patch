@@ -1,0 +1,32 @@
+From 922e295f784878aff9e0c2f56bf1ddfb19eaf4af Mon Sep 17 00:00:00 2001
+From: Mike Lothian <mike@fireburn.co.uk>
+Date: Tue, 15 Dec 2026 14:38:34 +0000
+Subject: [PATCH] scene: clip logical repaints to each view
+
+Scene::addLogicalRepaint() mapped the region into every view's device
+coordinates without clipping it, so an effect repainting one output
+scheduled a frame on every other output, with damage lying entirely off
+those outputs. Item repaints already clip to the view's device rect; do
+the same here.
+
+Signed-off-by: Mike Lothian <mike@fireburn.co.uk>
+---
+ src/scene/scene.cpp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/scene/scene.cpp b/src/scene/scene.cpp
+index f3aedbf196..91ddfbf67a 100644
+--- a/src/scene/scene.cpp
++++ b/src/scene/scene.cpp
+@@ -714,7 +714,7 @@ void Scene::addLogicalRepaint(const Region &logicalRegion)
+ 
+ void Scene::addLogicalRepaint(RenderView *view, const Region &logicalRegion)
+ {
+-    Region dirtyRegion = view->mapToDeviceCoordinatesAligned(logicalRegion);
++    const Region dirtyRegion = view->mapToDeviceCoordinatesAligned(logicalRegion) & view->deviceRect();
+     if (!dirtyRegion.isEmpty()) {
+         view->addDeviceRepaint(dirtyRegion);
+     }
+-- 
+2.56.1
+
