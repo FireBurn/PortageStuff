@@ -1,0 +1,2896 @@
+Soft float ABI with FP features on x86-64 and AArch64 (backport to 23.1.8)
+
+A module whose "float-abi" flag is "soft" passes and returns FP and vector
+values in general-purpose registers even when a function enables SSE/AVX or
+FP/NEON, so kernel code can use SIMD per function. LLVM 23 has no float-abi
+module flag accessor, so the flag is read directly, falling back to
+TargetOptions::FloatABIType, which is how rustc 1.100 passes it.
+
+Backport of three commits proposed upstream:
+  [SelectionDAG] Split FP libcall values through memory when needed
+  [X86] Honour the soft float-abi module flag on x86-64
+  [AArch64] Honour the soft float-abi module flag with FP enabled
+
+diff --git a/llvm/lib/CodeGen/SelectionDAG/SelectionDAGBuilder.cpp b/llvm/lib/CodeGen/SelectionDAG/SelectionDAGBuilder.cpp
+index 0f6bd53ca..f4f10172d 100644
+--- a/llvm/lib/CodeGen/SelectionDAG/SelectionDAGBuilder.cpp
++++ b/llvm/lib/CodeGen/SelectionDAG/SelectionDAGBuilder.cpp
+@@ -157,6 +157,91 @@ static SDValue getCopyFromPartsVector(SelectionDAG &DAG, const SDLoc &DL,
+                                       SDValue InChain,
+                                       std::optional<CallingConv::ID> CC);
+ 
++/// Whether a floating-point value held in integer parts can only be converted
++/// through memory: once types are legal, the integer of the value's width,
++/// through which it would otherwise be bitcast, may not be. This happens for a
++/// libcall made while legalizing an operation on a legal floating-point type
++/// that the target passes as integers, such as fp128 split into two i64, or
++/// double into two i32 on a 32-bit target.
++static bool needsFPPartsViaMemory(SelectionDAG &DAG, EVT ValueVT, MVT PartVT) {
++  const TargetLowering &TLI = DAG.getTargetLoweringInfo();
++  if (!DAG.NewNodesMustHaveLegalTypes || !ValueVT.isFloatingPoint() ||
++      !PartVT.isInteger() || !TLI.isTypeLegal(ValueVT))
++    return false;
++  EVT IntVT = EVT::getIntegerVT(*DAG.getContext(), ValueVT.getSizeInBits());
++  return !TLI.isTypeLegal(IntVT);
++}
++
++/// Create a stack slot that holds both \p ValueVT and \p NumParts of
++/// \p PartVT. In memory the parts are in the order getCopyToParts produces
++/// them, for either endianness.
++static SDValue createPartsSlot(SelectionDAG &DAG, EVT ValueVT,
++                               unsigned NumParts, MVT PartVT,
++                               MachinePointerInfo &PtrInfo) {
++  TypeSize Bytes = PartVT.getStoreSize() * NumParts;
++  if (TypeSize::isKnownLT(Bytes, ValueVT.getStoreSize()))
++    Bytes = ValueVT.getStoreSize();
++  const DataLayout &DL = DAG.getDataLayout();
++  Type *ValueTy = ValueVT.getTypeForEVT(*DAG.getContext());
++  Type *PartTy = EVT(PartVT).getTypeForEVT(*DAG.getContext());
++  SDValue Ptr =
++      DAG.CreateStackTemporary(Bytes, std::max(DL.getPrefTypeAlign(ValueTy),
++                                               DL.getPrefTypeAlign(PartTy)));
++  PtrInfo = MachinePointerInfo::getFixedStack(
++      DAG.getMachineFunction(), cast<FrameIndexSDNode>(Ptr)->getIndex());
++  return Ptr;
++}
++
++/// Assemble a floating-point value from integer parts through memory. A
++/// single part wider than the value holds it in its low bits.
++static SDValue getCopyFromFPPartsViaMemory(SelectionDAG &DAG, const SDLoc &DL,
++                                           const SDValue *Parts,
++                                           unsigned NumParts, MVT PartVT,
++                                           EVT ValueVT) {
++  MachinePointerInfo PtrInfo;
++  SDValue Ptr = createPartsSlot(DAG, ValueVT, NumParts, PartVT, PtrInfo);
++  SmallVector<SDValue, 4> Stores;
++  if (NumParts == 1 && EVT(PartVT).bitsGT(ValueVT)) {
++    EVT MemVT = EVT::getIntegerVT(*DAG.getContext(), ValueVT.getSizeInBits());
++    Stores.push_back(DAG.getTruncStore(DAG.getEntryNode(), DL, Parts[0], Ptr,
++                                       PtrInfo, MemVT));
++  } else {
++    assert(NumParts * PartVT.getSizeInBits() == ValueVT.getSizeInBits() &&
++           "Parts must tile the value");
++    TypeSize PartBytes = PartVT.getStoreSize();
++    for (unsigned I = 0; I != NumParts; ++I)
++      Stores.push_back(
++          DAG.getStore(DAG.getEntryNode(), DL, Parts[I],
++                       DAG.getObjectPtrOffset(DL, Ptr, PartBytes * I),
++                       PtrInfo.getWithOffset(PartBytes * I)));
++  }
++  return DAG.getLoad(ValueVT, DL, DAG.getTokenFactor(DL, Stores), Ptr, PtrInfo);
++}
++
++/// Split a floating-point value into integer parts through memory. A single
++/// part wider than the value holds it in its low bits.
++static void getCopyToFPPartsViaMemory(SelectionDAG &DAG, const SDLoc &DL,
++                                      SDValue Val, SDValue *Parts,
++                                      unsigned NumParts, MVT PartVT) {
++  EVT ValueVT = Val.getValueType();
++  MachinePointerInfo PtrInfo;
++  SDValue Ptr = createPartsSlot(DAG, ValueVT, NumParts, PartVT, PtrInfo);
++  SDValue Store = DAG.getStore(DAG.getEntryNode(), DL, Val, Ptr, PtrInfo);
++  if (NumParts == 1 && EVT(PartVT).bitsGT(ValueVT)) {
++    EVT MemVT = EVT::getIntegerVT(*DAG.getContext(), ValueVT.getSizeInBits());
++    Parts[0] =
++        DAG.getExtLoad(ISD::EXTLOAD, DL, PartVT, Store, Ptr, PtrInfo, MemVT);
++    return;
++  }
++  assert(NumParts * PartVT.getSizeInBits() == ValueVT.getSizeInBits() &&
++         "Parts must tile the value");
++  TypeSize PartBytes = PartVT.getStoreSize();
++  for (unsigned I = 0; I != NumParts; ++I)
++    Parts[I] = DAG.getLoad(PartVT, DL, Store,
++                           DAG.getObjectPtrOffset(DL, Ptr, PartBytes * I),
++                           PtrInfo.getWithOffset(PartBytes * I));
++}
++
+ /// getCopyFromParts - Create a value that contains the specified legal parts
+ /// combined into the value they represent.  If the parts combine to a type
+ /// larger than ValueVT then AssertOp can be used to specify whether the extra
+@@ -179,6 +264,10 @@ getCopyFromParts(SelectionDAG &DAG, const SDLoc &DL, const SDValue *Parts,
+                                   InChain, CC);
+ 
+   assert(NumParts > 0 && "No parts to assemble!");
++  if (needsFPPartsViaMemory(DAG, ValueVT, PartVT) &&
++      (NumParts > 1 || EVT(PartVT).bitsGT(ValueVT)))
++    return getCopyFromFPPartsViaMemory(DAG, DL, Parts, NumParts, PartVT,
++                                       ValueVT);
+   SDValue Val = Parts[0];
+ 
+   if (NumParts > 1) {
+@@ -517,6 +606,10 @@ getCopyToParts(SelectionDAG &DAG, const SDLoc &DL, SDValue Val, SDValue *Parts,
+     return getCopyToPartsVector(DAG, DL, Val, Parts, NumParts, PartVT, V,
+                                 CallConv);
+ 
++  if (NumParts != 0 && needsFPPartsViaMemory(DAG, ValueVT, PartVT) &&
++      (NumParts > 1 || EVT(PartVT).bitsGT(ValueVT)))
++    return getCopyToFPPartsViaMemory(DAG, DL, Val, Parts, NumParts, PartVT);
++
+   unsigned OrigNumParts = NumParts;
+   assert(DAG.getTargetLoweringInfo().isTypeLegal(PartVT) &&
+          "Copying to an illegal type!");
+@@ -12076,6 +12169,9 @@ static void tryToElideArgumentCopy(
+ 
+ void SelectionDAGISel::LowerArguments(const Function &F) {
+   SelectionDAG &DAG = SDB->DAG;
++  // Arguments are lowered before type legalization, like the rest of the
++  // entry block, whatever the previous function left this set to.
++  DAG.NewNodesMustHaveLegalTypes = false;
+   SDLoc dl = SDB->getCurSDLoc();
+   const DataLayout &DL = DAG.getDataLayout();
+   SmallVector<ISD::InputArg, 16> Ins;
+diff --git a/llvm/lib/Target/AArch64/AArch64ISelLowering.cpp b/llvm/lib/Target/AArch64/AArch64ISelLowering.cpp
+index 8198a0539..e9a1b9d65 100644
+--- a/llvm/lib/Target/AArch64/AArch64ISelLowering.cpp
++++ b/llvm/lib/Target/AArch64/AArch64ISelLowering.cpp
+@@ -3176,6 +3176,11 @@ bool AArch64TargetLowering::allowsMisalignedMemoryAccesses(
+ FastISel *AArch64TargetLowering::createFastISel(
+     FunctionLoweringInfo &funcInfo, const TargetLibraryInfo *libInfo,
+     const LibcallLoweringInfo *libcallLowering) const {
++  // Fast instruction selection lowers arguments, calls and returns without
++  // the calling-convention type hooks the soft float ABI is built on. A
++  // function without FP needs none of them.
++  if (Subtarget->useSoftFloatABI() && Subtarget->hasFPARMv8())
++    return nullptr;
+   return AArch64::createFastISel(funcInfo, libInfo, libcallLowering);
+ }
+ 
+@@ -9056,12 +9061,37 @@ SDValue AArch64TargetLowering::lowerEHPadEntry(SDValue Chain, SDLoc const &DL,
+   return Chain;
+ }
+ 
++/// A soft float ABI has no way to pass a scalable type, which only fits in SVE
++/// registers, and does not define the vector calling conventions. Reports the
++/// first of these that \p CC or \p VTs use and returns true if there was one.
++static bool diagnoseSoftFloatABI(SelectionDAG &DAG, const SDLoc &DL,
++                                 CallingConv::ID CC, ArrayRef<EVT> VTs) {
++  const char *Msg = nullptr;
++  if (CC == CallingConv::AArch64_VectorCall ||
++      CC == CallingConv::AArch64_SVE_VectorCall)
++    Msg = "this calling convention is not supported under a soft float ABI";
++  else if (any_of(VTs, [](EVT VT) { return VT.isScalableVT(); }))
++    Msg = "scalable types cannot be passed or returned under a soft float ABI";
++  if (!Msg)
++    return false;
++  DAG.getContext()->diagnose(DiagnosticInfoUnsupported(
++      DAG.getMachineFunction().getFunction(), Msg, DL.getDebugLoc()));
++  return true;
++}
++
+ SDValue AArch64TargetLowering::LowerFormalArguments(
+     SDValue Chain, CallingConv::ID CallConv, bool isVarArg,
+     const SmallVectorImpl<ISD::InputArg> &Ins, const SDLoc &DL,
+     SelectionDAG &DAG, SmallVectorImpl<SDValue> &InVals) const {
+   MachineFunction &MF = DAG.getMachineFunction();
+   const Function &F = MF.getFunction();
++  if (Subtarget->useSoftFloatABI()) {
++    SmallVector<EVT, 4> VTs;
++    ComputeValueVTs(*this, DAG.getDataLayout(), F.getReturnType(), VTs);
++    for (const ISD::InputArg &In : Ins)
++      VTs.push_back(In.ArgVT);
++    diagnoseSoftFloatABI(DAG, DL, CallConv, VTs);
++  }
+   MachineFrameInfo &MFI = MF.getFrameInfo();
+   bool IsWin64 =
+       Subtarget->isCallingConvWin64(F.getCallingConv(), F.isVarArg());
+@@ -9407,7 +9437,9 @@ SDValue AArch64TargetLowering::LowerFormalArguments(
+     if (MFI.hasMustTailInVarArgFunc()) {
+       SmallVector<MVT, 2> RegParmTypes;
+       RegParmTypes.push_back(MVT::i64);
+-      RegParmTypes.push_back(MVT::f128);
++      // Under a soft float ABI no argument arrives in an FPR.
++      if (Subtarget->hasFPARMv8() && !Subtarget->useSoftFloatABI())
++        RegParmTypes.push_back(MVT::f128);
+       // Compute the set of forwarded registers. The rest are scratch.
+       SmallVectorImpl<ForwardedRegister> &Forwards =
+                                        FuncInfo->getForwardedMustTailRegParms();
+@@ -9583,7 +9615,8 @@ void AArch64TargetLowering::saveVarArgRegisters(CCState &CCInfo,
+   FuncInfo->setVarArgsGPRIndex(GPRIdx);
+   FuncInfo->setVarArgsGPRSize(GPRSaveSize);
+ 
+-  if (Subtarget->hasFPARMv8() && !IsWin64) {
++  // Under a soft float ABI no variadic argument arrives in an FPR.
++  if (Subtarget->hasFPARMv8() && !Subtarget->useSoftFloatABI() && !IsWin64) {
+     auto FPRArgRegs = AArch64::getFPRArgRegs();
+     const unsigned NumFPRArgRegs = FPRArgRegs.size();
+     unsigned FirstVariadicFPR = CCInfo.getFirstUnallocated(FPRArgRegs);
+@@ -10186,6 +10219,20 @@ AArch64TargetLowering::LowerCall(CallLoweringInfo &CLI,
+   CallingConv::ID &CallConv = CLI.CallConv;
+   bool IsVarArg = CLI.IsVarArg;
+   const CallBase *CB = CLI.CB;
++  if (Subtarget->useSoftFloatABI()) {
++    SmallVector<EVT, 8> VTs;
++    for (const ISD::OutputArg &Out : Outs)
++      VTs.push_back(Out.ArgVT);
++    for (const ISD::InputArg &In : Ins)
++      VTs.push_back(In.ArgVT);
++    // Lowering the call would only fail again on the same types.
++    if (diagnoseSoftFloatABI(DAG, DL, CallConv, VTs)) {
++      CLI.IsTailCall = false;
++      for (const ISD::InputArg &In : Ins)
++        InVals.push_back(DAG.getUNDEF(In.VT));
++      return CLI.Chain;
++    }
++  }
+ 
+   MachineFunction &MF = DAG.getMachineFunction();
+   MachineFunction::CallSiteInfo CSInfo;
+@@ -35258,9 +35305,27 @@ unsigned AArch64TargetLowering::getMinimumJumpTableEntries() const {
+   return Subtarget->getMinimumJumpTableEntries();
+ }
+ 
++// Under a soft float ABI a floating-point value crosses a call as the integer
++// of its width and a fixed-length vector crosses it element by element, so
++// that no FP or SIMD register is involved whatever the function itself uses.
++// Scalable vectors have no such form; calls that pass them are diagnosed.
++static bool isSoftFloatABIType(const AArch64Subtarget &Subtarget, EVT VT) {
++  return Subtarget.useSoftFloatABI() && !VT.isScalableVT() &&
++         (VT.isVector() || VT.isFloatingPoint());
++}
++
++static EVT getSoftFloatABIElementType(EVT VT) {
++  EVT EltVT = VT.getScalarType();
++  return EltVT.isFloatingPoint() ? EltVT.changeTypeToInteger() : EltVT;
++}
++
+ MVT AArch64TargetLowering::getRegisterTypeForCallingConv(LLVMContext &Context,
+                                                          CallingConv::ID CC,
+                                                          EVT VT) const {
++  if (isSoftFloatABIType(*Subtarget, VT))
++    return TargetLowering::getRegisterTypeForCallingConv(
++        Context, CC, getSoftFloatABIElementType(VT));
++
+   bool NonUnitFixedLengthVector =
+       VT.isFixedLengthVector() && !VT.getVectorElementCount().isScalar();
+   if (!NonUnitFixedLengthVector || !Subtarget->useSVEForFixedLengthVectors())
+@@ -35276,6 +35341,12 @@ MVT AArch64TargetLowering::getRegisterTypeForCallingConv(LLVMContext &Context,
+ 
+ unsigned AArch64TargetLowering::getNumRegistersForCallingConv(
+     LLVMContext &Context, CallingConv::ID CC, EVT VT) const {
++  if (isSoftFloatABIType(*Subtarget, VT)) {
++    unsigned NumElts = VT.isVector() ? VT.getVectorNumElements() : 1;
++    return NumElts * TargetLowering::getNumRegistersForCallingConv(
++                         Context, CC, getSoftFloatABIElementType(VT));
++  }
++
+   bool NonUnitFixedLengthVector =
+       VT.isFixedLengthVector() && !VT.getVectorElementCount().isScalar();
+   if (!NonUnitFixedLengthVector || !Subtarget->useSVEForFixedLengthVectors())
+@@ -35291,6 +35362,16 @@ unsigned AArch64TargetLowering::getNumRegistersForCallingConv(
+ unsigned AArch64TargetLowering::getVectorTypeBreakdownForCallingConv(
+     LLVMContext &Context, CallingConv::ID CC, EVT VT, EVT &IntermediateVT,
+     unsigned &NumIntermediates, MVT &RegisterVT) const {
++  // Each element is passed as a scalar of its own type, so the count agrees
++  // with getNumRegistersForCallingConv for every element type.
++  if (isSoftFloatABIType(*Subtarget, VT)) {
++    IntermediateVT = VT.getVectorElementType();
++    NumIntermediates = VT.getVectorNumElements();
++    RegisterVT = getRegisterTypeForCallingConv(Context, CC, IntermediateVT);
++    return NumIntermediates *
++           getNumRegistersForCallingConv(Context, CC, IntermediateVT);
++  }
++
+   int NumRegs = TargetLowering::getVectorTypeBreakdownForCallingConv(
+       Context, CC, VT, IntermediateVT, NumIntermediates, RegisterVT);
+   if (!RegisterVT.isFixedLengthVector() ||
+diff --git a/llvm/lib/Target/AArch64/AArch64Subtarget.cpp b/llvm/lib/Target/AArch64/AArch64Subtarget.cpp
+index 9ee3d0cc9..4b9ea3c2e 100644
+--- a/llvm/lib/Target/AArch64/AArch64Subtarget.cpp
++++ b/llvm/lib/Target/AArch64/AArch64Subtarget.cpp
+@@ -355,7 +355,8 @@ AArch64Subtarget::AArch64Subtarget(const Triple &TT, StringRef CPU,
+                                    unsigned MaxSVEVectorSizeInBitsOverride,
+                                    bool IsStreaming, bool IsStreamingCompatible,
+                                    bool HasMinSize,
+-                                   bool EnableSRLTSubregToRegMitigation)
++                                   bool EnableSRLTSubregToRegMitigation,
++                                   bool SoftFloatABI)
+     : AArch64GenSubtargetInfo(TT, CPU, TuneCPU, FS),
+       ReserveXRegister(AArch64::GPR64commonRegClass.getNumRegs()),
+       ReserveXRegisterForRA(AArch64::GPR64commonRegClass.getNumRegs()),
+@@ -369,6 +370,7 @@ AArch64Subtarget::AArch64Subtarget(const Triple &TT, StringRef CPU,
+       MinSVEVectorSizeInBits(MinSVEVectorSizeInBitsOverride),
+       MaxSVEVectorSizeInBits(MaxSVEVectorSizeInBitsOverride),
+       EnableSRLTSubregToRegMitigation(EnableSRLTSubregToRegMitigation),
++      SoftFloatABI(SoftFloatABI),
+       // To benefit from SME2's strided-register multi-vector load/store
+       // instructions we'll need to enable subreg liveness. Our longer
+       // term aim is to make this the default, regardless of streaming
+diff --git a/llvm/lib/Target/AArch64/AArch64Subtarget.h b/llvm/lib/Target/AArch64/AArch64Subtarget.h
+index b7b4a0e53..57857d941 100644
+--- a/llvm/lib/Target/AArch64/AArch64Subtarget.h
++++ b/llvm/lib/Target/AArch64/AArch64Subtarget.h
+@@ -90,6 +90,7 @@ protected:
+   unsigned MinSVEVectorSizeInBits;
+   unsigned MaxSVEVectorSizeInBits;
+   bool EnableSRLTSubregToRegMitigation;
++  bool SoftFloatABI;
+   unsigned VScaleForTuning = 1;
+   TailFoldingOpts DefaultSVETFOpts = TailFoldingOpts::Disabled;
+ 
+@@ -131,7 +132,8 @@ public:
+                    unsigned MaxSVEVectorSizeInBitsOverride = 0,
+                    bool IsStreaming = false, bool IsStreamingCompatible = false,
+                    bool HasMinSize = false,
+-                   bool EnableSRLTSubregToRegMitigation = false);
++                   bool EnableSRLTSubregToRegMitigation = false,
++                   bool SoftFloatABI = false);
+ 
+ // Getters for SubtargetFeatures defined in tablegen
+ #define GET_SUBTARGETINFO_MACRO(ATTRIBUTE, DEFAULT, GETTER)                    \
+@@ -483,6 +485,13 @@ public:
+     return EnableSRLTSubregToRegMitigation;
+   }
+ 
++  /// Whether calls pass floating-point and vector values in general-purpose
++  /// registers. This follows the module's float ABI, not the function's
++  /// features, so a function that uses FP or Advanced SIMD internally still
++  /// calls and is called the same way as one built without them. Only ELF
++  /// targets take this from the module.
++  bool useSoftFloatABI() const { return SoftFloatABI && isTargetELF(); }
++
+   /// Choose a method of checking LR before performing a tail call.
+   AArch64PAuth::AuthCheckMethod
+   getAuthenticatedLRCheckMethod(const MachineFunction &MF) const;
+diff --git a/llvm/lib/Target/AArch64/AArch64TargetMachine.cpp b/llvm/lib/Target/AArch64/AArch64TargetMachine.cpp
+index 0841f50c2..776931cd5 100644
+--- a/llvm/lib/Target/AArch64/AArch64TargetMachine.cpp
++++ b/llvm/lib/Target/AArch64/AArch64TargetMachine.cpp
+@@ -496,12 +496,21 @@ AArch64TargetMachine::getSubtargetImpl(const Function &F) const {
+   Key += "HasMinSize=";
+   Key += utostr(HasMinSize);
+ 
++  // LLVM 23 has no float-abi module flag accessor; read the flag directly and
++  // fall back to the target options, which is how rustc passes it here.
++  bool SoftFloatABI = Options.FloatABIType == FloatABI::Soft;
++  if (auto *MD = dyn_cast_or_null<MDString>(
++          F.getParent()->getModuleFlag("float-abi")))
++    SoftFloatABI = MD->getString() == "soft";
++  Key += "SoftFloatABI=";
++  Key += utostr(SoftFloatABI);
++
+   auto &I = SubtargetMap[Key];
+   if (!I) {
+     I = std::make_unique<AArch64Subtarget>(
+         TargetTriple, CPU, TuneCPU, FS, *this, isLittle, MinSVEVectorSize,
+         MaxSVEVectorSize, IsStreaming, IsStreamingCompatible, HasMinSize,
+-        EnableSRLTSubregToRegMitigation);
++        EnableSRLTSubregToRegMitigation, SoftFloatABI);
+   }
+ 
+   if (IsStreaming && !I->hasSME())
+diff --git a/llvm/lib/Target/AArch64/GISel/AArch64CallLowering.cpp b/llvm/lib/Target/AArch64/GISel/AArch64CallLowering.cpp
+index 764391764..b75af654a 100644
+--- a/llvm/lib/Target/AArch64/GISel/AArch64CallLowering.cpp
++++ b/llvm/lib/Target/AArch64/GISel/AArch64CallLowering.cpp
+@@ -410,6 +410,10 @@ bool AArch64CallLowering::lowerReturn(MachineIRBuilder &MIRBuilder,
+                                       ArrayRef<Register> VRegs,
+                                       FunctionLoweringInfo &FLI,
+                                       Register SwiftErrorVReg) const {
++  // The soft float ABI is only implemented in SelectionDAG.
++  const auto &ST = MIRBuilder.getMF().getSubtarget<AArch64Subtarget>();
++  if (ST.useSoftFloatABI() && ST.hasFPARMv8())
++    return false;
+   auto MIB = MIRBuilder.buildInstrNoInsert(AArch64::RET_ReallyLR);
+   assert(((Val && !VRegs.empty()) || (!Val && VRegs.empty())) &&
+          "Return value without a vreg");
+@@ -709,6 +713,9 @@ bool AArch64CallLowering::lowerFormalArguments(
+   if (F.isVarArg() && Subtarget.isWindowsArm64EC())
+     return false;
+ 
++  if (Subtarget.useSoftFloatABI() && Subtarget.hasFPARMv8())
++    return false;
++
+   // Arm64EC thunks have a special calling convention which is only implemented
+   // in SelectionDAG; bail out for now.
+   if (F.getCallingConv() == CallingConv::ARM64EC_Thunk_Native ||
+@@ -1330,6 +1337,9 @@ bool AArch64CallLowering::lowerCall(MachineIRBuilder &MIRBuilder,
+   const AArch64TargetLowering &TLI = *getTLI<AArch64TargetLowering>();
+   const AArch64Subtarget &Subtarget = MF.getSubtarget<AArch64Subtarget>();
+ 
++  if (Subtarget.useSoftFloatABI() && Subtarget.hasFPARMv8())
++    return false;
++
+   // Arm64EC has extra requirements for varargs calls; bail out for now.
+   //
+   // Arm64EC has special mangling rules for calls; bail out on all calls for
+diff --git a/llvm/lib/Target/X86/GISel/X86CallLowering.cpp b/llvm/lib/Target/X86/GISel/X86CallLowering.cpp
+index 28764b535..205fb854d 100644
+--- a/llvm/lib/Target/X86/GISel/X86CallLowering.cpp
++++ b/llvm/lib/Target/X86/GISel/X86CallLowering.cpp
+@@ -150,9 +150,12 @@ bool X86CallLowering::lowerReturn(MachineIRBuilder &MIRBuilder,
+   assert(((Val && !VRegs.empty()) || (!Val && VRegs.empty())) &&
+          "Return value without a vreg");
+   MachineFunction &MF = MIRBuilder.getMF();
++  const auto &STI = MF.getSubtarget<X86Subtarget>();
++  // The soft float ABI is only implemented in SelectionDAG.
++  if (STI.useSoftFloatABI())
++    return false;
+   auto MIB = MIRBuilder.buildInstrNoInsert(X86::RET).addImm(0);
+   auto FuncInfo = MF.getInfo<X86MachineFunctionInfo>();
+-  const auto &STI = MF.getSubtarget<X86Subtarget>();
+   Register RetReg = STI.is64Bit() ? X86::RAX : X86::EAX;
+ 
+   if (!FLI.CanLowerReturn) {
+@@ -270,6 +273,9 @@ bool X86CallLowering::lowerFormalArguments(MachineIRBuilder &MIRBuilder,
+   auto DL = MF.getDataLayout();
+   auto FuncInfo = MF.getInfo<X86MachineFunctionInfo>();
+ 
++  if (MF.getSubtarget<X86Subtarget>().useSoftFloatABI())
++    return false;
++
+   SmallVector<ArgInfo, 8> SplitArgs;
+ 
+   if (!FLI.CanLowerReturn)
+@@ -329,6 +335,9 @@ bool X86CallLowering::lowerCall(MachineIRBuilder &MIRBuilder,
+   const TargetInstrInfo &TII = *STI.getInstrInfo();
+   const X86RegisterInfo *TRI = STI.getRegisterInfo();
+ 
++  if (STI.useSoftFloatABI())
++    return false;
++
+   // Handle only Linux C, X86_64_SysV calling conventions for now.
+   if (!STI.isTargetLinux() || !(Info.CallConv == CallingConv::C ||
+                                 Info.CallConv == CallingConv::X86_64_SysV))
+diff --git a/llvm/lib/Target/X86/X86ISelLowering.cpp b/llvm/lib/Target/X86/X86ISelLowering.cpp
+index 4f3456064..104619ae2 100644
+--- a/llvm/lib/Target/X86/X86ISelLowering.cpp
++++ b/llvm/lib/Target/X86/X86ISelLowering.cpp
+@@ -2921,6 +2921,11 @@ X86TargetLowering::getPreferredVectorAction(MVT VT) const {
+ FastISel *X86TargetLowering::createFastISel(
+     FunctionLoweringInfo &funcInfo, const TargetLibraryInfo *libInfo,
+     const LibcallLoweringInfo *libcallLowering) const {
++  // Fast instruction selection lowers arguments, calls and returns without
++  // the calling-convention type hooks the soft float ABI is built on. A
++  // soft-float function needs none of them.
++  if (Subtarget.useSoftFloatABI() && !Subtarget.useSoftFloat())
++    return nullptr;
+   return X86::createFastISel(funcInfo, libInfo, libcallLowering);
+ }
+ 
+@@ -26702,11 +26707,38 @@ SDValue X86TargetLowering::LowerVAARG(SDValue Op, SelectionDAG &DAG) const {
+   // TODO: Implement the AMD64 ABI in its entirety. This simple
+   // selection mechanism works only for the basic types.
+   assert(ArgVT != MVT::f80 && "va_arg for f80 not yet implemented");
+-  if (ArgVT.isFloatingPoint() && ArgSize <= 16 /*bytes*/) {
++
++  // A soft float ABI passes a vector element by element, each in its own
++  // eightbyte, so read it back the same way.
++  if (Subtarget.useSoftFloatABI() && ArgVT.isVector()) {
++    EVT EltVT = ArgVT.getVectorElementType();
++    if (EltVT == MVT::i1) {
++      DAG.getContext()->diagnose(DiagnosticInfoUnsupported(
++          MF.getFunction(), "va_arg of a boolean vector under a soft float ABI",
++          dl.getDebugLoc()));
++      return DAG.getMergeValues({DAG.getUNDEF(ArgVT), Chain}, dl);
++    }
++    llvm::Align EltAlign = DAG.getDataLayout().getABITypeAlign(
++        EltVT.getTypeForEVT(*DAG.getContext()));
++    SmallVector<SDValue, 16> Elts;
++    for (unsigned I = 0, E = ArgVT.getVectorNumElements(); I != E; ++I) {
++      SDValue Elt = DAG.getVAArg(EltVT, dl, Chain, SrcPtr, Op.getOperand(2),
++                                 EltAlign.value());
++      Chain = Elt.getValue(1);
++      Elts.push_back(Elt);
++    }
++    return DAG.getMergeValues({DAG.getBuildVector(ArgVT, dl, Elts), Chain}, dl);
++  }
++
++  if (ArgVT.isFloatingPoint() && ArgSize <= 16 /*bytes*/ &&
++      !Subtarget.useSoftFloatABI()) {
+     ArgMode = 2;  // Argument passed in XMM register. Use fp_offset.
+   } else {
+-    assert(ArgVT.isInteger() && ArgSize <= 32 /*bytes*/ &&
+-           "Unhandled argument type in LowerVAARG");
++    // A soft float ABI passes floating-point values in GPRs.
++    assert((ArgVT.isInteger() || Subtarget.useSoftFloatABI()) &&
++           ArgSize <= 32 /*bytes*/ && "Unhandled argument type in LowerVAARG");
++    assert(!(Subtarget.useSoftFloatABI() && ArgVT.isVector()) &&
++           "vector va_arg is read element by element");
+     ArgMode = 1;  // Argument passed in GPR64 register(s). Use gp_offset.
+   }
+ 
+@@ -26731,8 +26763,12 @@ SDValue X86TargetLowering::LowerVAARG(SDValue Op, SelectionDAG &DAG) const {
+       MachineMemOperand::MOLoad | MachineMemOperand::MOStore);
+   Chain = VAARG.getValue(1);
+ 
+-  // Load the next argument and return it
+-  return DAG.getLoad(ArgVT, dl, Chain, VAARG, MachinePointerInfo());
++  // Load the next argument and return it. A value read from the GPR save
++  // area is only 8-byte aligned, whatever its type.
++  MaybeAlign LoadAlign;
++  if (ArgMode == 1 && Subtarget.useSoftFloatABI())
++    LoadAlign = llvm::Align(8);
++  return DAG.getLoad(ArgVT, dl, Chain, VAARG, MachinePointerInfo(), LoadAlign);
+ }
+ 
+ static SDValue LowerVACOPY(SDValue Op, const X86Subtarget &Subtarget,
+@@ -36846,11 +36882,13 @@ X86TargetLowering::EmitVAARGWithCustomInserter(MachineInstr &MI,
+           .addReg(RegSaveReg);
+     }
+ 
+-    // Compute the offset for the next argument
++    // Compute the offset for the next argument. Under a soft float ABI an
++    // fp128 takes two GPRs.
++    unsigned GPAdvance = Subtarget.useSoftFloatABI() ? ArgSizeA8 : 8;
+     Register NextOffsetReg = MRI.createVirtualRegister(OffsetRegClass);
+     BuildMI(offsetMBB, MIMD, TII->get(X86::ADD32ri), NextOffsetReg)
+       .addReg(OffsetReg)
+-      .addImm(UseFPOffset ? 16 : 8);
++      .addImm(UseFPOffset ? 16 : GPAdvance);
+ 
+     // Store it back into the va_list.
+     BuildMI(offsetMBB, MIMD, TII->get(X86::MOV32mr))
+diff --git a/llvm/lib/Target/X86/X86ISelLoweringCall.cpp b/llvm/lib/Target/X86/X86ISelLoweringCall.cpp
+index 8f14198cf..fc065b82a 100644
+--- a/llvm/lib/Target/X86/X86ISelLoweringCall.cpp
++++ b/llvm/lib/Target/X86/X86ISelLoweringCall.cpp
+@@ -21,6 +21,7 @@
+ #include "X86TargetMachine.h"
+ #include "llvm/ADT/Statistic.h"
+ #include "llvm/Analysis/ObjCARCUtil.h"
++#include "llvm/CodeGen/Analysis.h"
+ #include "llvm/CodeGen/MachineJumpTableInfo.h"
+ #include "llvm/CodeGen/MachineModuleInfo.h"
+ #include "llvm/CodeGen/WinEHFuncInfo.h"
+@@ -101,9 +102,29 @@ handleMaskRegisterForCallingConv(unsigned NumElts, CallingConv::ID CC,
+   return {MVT::INVALID_SIMPLE_VALUE_TYPE, 0};
+ }
+ 
++// Under a soft float ABI a floating-point value crosses a call as the integer
++// of its width and a vector crosses it element by element, so that no x87,
++// SSE or AVX register is involved whatever the function itself uses. x87 long
++// double keeps its usual convention: it is passed in memory, and returning it
++// in ST0 needs x87 whatever the float ABI.
++static bool isSoftFloatABIType(const X86Subtarget &Subtarget, EVT VT) {
++  return Subtarget.useSoftFloatABI() &&
++         (VT.isVector() || VT.isFloatingPoint()) &&
++         VT.getScalarType() != MVT::f80;
++}
++
++static EVT getSoftFloatABIElementType(EVT VT) {
++  EVT EltVT = VT.getScalarType();
++  return EltVT.isFloatingPoint() ? EltVT.changeTypeToInteger() : EltVT;
++}
++
+ MVT X86TargetLowering::getRegisterTypeForCallingConv(LLVMContext &Context,
+                                                      CallingConv::ID CC,
+                                                      EVT VT) const {
++  if (isSoftFloatABIType(Subtarget, VT))
++    return TargetLowering::getRegisterTypeForCallingConv(
++        Context, CC, getSoftFloatABIElementType(VT));
++
+   if (VT.isVector()) {
+     if (VT.getVectorElementType() == MVT::i1 && Subtarget.hasAVX512()) {
+       unsigned NumElts = VT.getVectorNumElements();
+@@ -140,6 +161,12 @@ MVT X86TargetLowering::getRegisterTypeForCallingConv(LLVMContext &Context,
+ unsigned X86TargetLowering::getNumRegistersForCallingConv(LLVMContext &Context,
+                                                           CallingConv::ID CC,
+                                                           EVT VT) const {
++  if (isSoftFloatABIType(Subtarget, VT)) {
++    unsigned NumElts = VT.isVector() ? VT.getVectorNumElements() : 1;
++    return NumElts * TargetLowering::getNumRegistersForCallingConv(
++                         Context, CC, getSoftFloatABIElementType(VT));
++  }
++
+   if (VT.isVector()) {
+     if (VT.getVectorElementType() == MVT::i1 && Subtarget.hasAVX512()) {
+       unsigned NumElts = VT.getVectorNumElements();
+@@ -175,6 +202,16 @@ unsigned X86TargetLowering::getNumRegistersForCallingConv(LLVMContext &Context,
+ unsigned X86TargetLowering::getVectorTypeBreakdownForCallingConv(
+     LLVMContext &Context, CallingConv::ID CC, EVT VT, EVT &IntermediateVT,
+     unsigned &NumIntermediates, MVT &RegisterVT) const {
++  // Each element is passed as a scalar of its own type, so the count agrees
++  // with getNumRegistersForCallingConv for every element type.
++  if (isSoftFloatABIType(Subtarget, VT)) {
++    IntermediateVT = VT.getVectorElementType();
++    NumIntermediates = VT.getVectorNumElements();
++    RegisterVT = getRegisterTypeForCallingConv(Context, CC, IntermediateVT);
++    return NumIntermediates *
++           getNumRegistersForCallingConv(Context, CC, IntermediateVT);
++  }
++
+   // Break wide or odd vXi1 vectors into scalars to match avx2 behavior.
+   if (VT.isVectorOf(MVT::i1) && Subtarget.hasAVX512() &&
+       (!isPowerOf2_32(VT.getVectorNumElements()) ||
+@@ -242,8 +279,9 @@ bool X86TargetLowering::functionArgumentNeedsConsecutiveRegisters(
+   if (Ty->isIntegerTy(128))
+     return true;
+ 
+-  // On x86-32, fp128 acts the same as i128.
+-  if (Subtarget.is32Bit() && Ty->isFP128Ty())
++  // On x86-32, fp128 acts the same as i128, and so does it on x86-64 under a
++  // soft float ABI, where it is passed in GPRs.
++  if ((Subtarget.is32Bit() || Subtarget.useSoftFloatABI()) && Ty->isFP128Ty())
+     return true;
+ 
+   return false;
+@@ -1479,7 +1517,7 @@ static ArrayRef<MCPhysReg> get64BitArgumentXMMs(MachineFunction &MF,
+     return {};
+   }
+ 
+-  bool isSoftFloat = Subtarget.useSoftFloat();
++  bool isSoftFloat = Subtarget.useSoftFloat() || Subtarget.useSoftFloatABI();
+   if (isSoftFloat || !Subtarget.hasSSE1())
+     // Kernel mode asks for SSE to be disabled, so there are no XMM argument
+     // registers.
+@@ -1656,15 +1694,18 @@ void VarArgsLoweringHelper::createVarArgAreaAndStoreRegisters(
+ void VarArgsLoweringHelper::forwardMustTailParameters(SDValue &Chain) {
+   // Find the largest legal vector type.
+   MVT VecVT = MVT::Other;
+-  // FIXME: Only some x86_32 calling conventions support AVX512.
+-  if (Subtarget.useAVX512Regs() &&
+-      (is64Bit() || (CallConv == CallingConv::X86_VectorCall ||
+-                     CallConv == CallingConv::Intel_OCL_BI)))
+-    VecVT = MVT::v16f32;
+-  else if (Subtarget.hasAVX())
+-    VecVT = MVT::v8f32;
+-  else if (Subtarget.hasSSE2())
+-    VecVT = MVT::v4f32;
++  // A soft float ABI passes no argument in a vector register.
++  if (!Subtarget.useSoftFloatABI()) {
++    // FIXME: Only some x86_32 calling conventions support AVX512.
++    if (Subtarget.useAVX512Regs() &&
++        (is64Bit() || (CallConv == CallingConv::X86_VectorCall ||
++                       CallConv == CallingConv::Intel_OCL_BI)))
++      VecVT = MVT::v16f32;
++    else if (Subtarget.hasAVX())
++      VecVT = MVT::v8f32;
++    else if (Subtarget.hasSSE2())
++      VecVT = MVT::v4f32;
++  }
+ 
+   // We forward some GPRs and some vector types.
+   SmallVector<MVT, 2> RegParmTypes;
+@@ -1708,6 +1749,23 @@ void VarArgsLoweringHelper::lowerVarArgsParameters(SDValue &Chain,
+     forwardMustTailParameters(Chain);
+ }
+ 
++/// The soft float ABI has no convention for x86_fp80, which needs x87 to be
++/// returned, or for the vector calling conventions.
++static void diagnoseSoftFloatABI(SelectionDAG &DAG, const SDLoc &DL,
++                                 const X86Subtarget &Subtarget,
++                                 CallingConv::ID CC, ArrayRef<EVT> VTs) {
++  const char *Msg = nullptr;
++  if (CC == CallingConv::X86_VectorCall || CC == CallingConv::Intel_OCL_BI)
++    Msg = "this calling convention is not supported under a soft float ABI";
++  else if (any_of(VTs, [](EVT VT) { return VT == MVT::f80; }))
++    Msg = "x86_fp80 cannot be passed or returned under a soft float ABI";
++  if (!Msg)
++    return;
++  const Function &F = DAG.getMachineFunction().getFunction();
++  DAG.getContext()->diagnose(
++      DiagnosticInfoUnsupported(F, Msg, DL.getDebugLoc()));
++}
++
+ SDValue X86TargetLowering::LowerFormalArguments(
+     SDValue Chain, CallingConv::ID CallConv, bool IsVarArg,
+     const SmallVectorImpl<ISD::InputArg> &Ins, const SDLoc &dl,
+@@ -1724,6 +1782,14 @@ SDValue X86TargetLowering::LowerFormalArguments(
+   bool Is64Bit = Subtarget.is64Bit();
+   bool IsWin64 = Subtarget.isCallingConvWin64(CallConv);
+ 
++  if (Subtarget.useSoftFloatABI()) {
++    SmallVector<EVT, 4> VTs;
++    ComputeValueVTs(*this, DAG.getDataLayout(), F.getReturnType(), VTs);
++    for (const ISD::InputArg &In : Ins)
++      VTs.push_back(In.ArgVT);
++    diagnoseSoftFloatABI(DAG, dl, Subtarget, CallConv, VTs);
++  }
++
+   // On x86_64 with x87 disabled, x86_fp80 cannot be handled: the type would
+   // need to be returned/passed in x87 registers (FP0/FP1) which are
+   // unavailable. Emit a clear diagnostic instead of crashing later with
+@@ -2103,6 +2169,15 @@ X86TargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
+   MachineFunction &MF = DAG.getMachineFunction();
+   bool Is64Bit        = Subtarget.is64Bit();
+   bool IsWin64 = Subtarget.isCallingConvWin64(CallConv);
++
++  if (Subtarget.useSoftFloatABI()) {
++    SmallVector<EVT, 8> VTs;
++    for (const ISD::OutputArg &Out : Outs)
++      VTs.push_back(Out.ArgVT);
++    for (const ISD::InputArg &In : Ins)
++      VTs.push_back(In.ArgVT);
++    diagnoseSoftFloatABI(DAG, dl, Subtarget, CallConv, VTs);
++  }
+   bool ShouldGuaranteeTCO = shouldGuaranteeTCO(
+       CallConv, MF.getTarget().Options.GuaranteedTailCallOpt);
+   X86MachineFunctionInfo *X86Info = MF.getInfo<X86MachineFunctionInfo>();
+@@ -2460,7 +2535,8 @@ X86TargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
+   }
+ 
+   if (Is64Bit && isVarArg && !IsWin64 && !IsMustTail &&
+-      (Subtarget.hasSSE1() || !M->getModuleFlag("SkipRaxSetup"))) {
++      ((Subtarget.hasSSE1() && !Subtarget.useSoftFloatABI()) ||
++       !M->getModuleFlag("SkipRaxSetup"))) {
+     // From AMD64 ABI document:
+     // For calls that may call functions that use varargs or stdargs
+     // (prototype-less calls or calls to functions containing ellipsis (...) in
+diff --git a/llvm/lib/Target/X86/X86Subtarget.cpp b/llvm/lib/Target/X86/X86Subtarget.cpp
+index ed2da3128..1e612f25f 100644
+--- a/llvm/lib/Target/X86/X86Subtarget.cpp
++++ b/llvm/lib/Target/X86/X86Subtarget.cpp
+@@ -318,12 +318,12 @@ X86Subtarget::X86Subtarget(const Triple &TT, StringRef CPU, StringRef TuneCPU,
+                            StringRef FS, const X86TargetMachine &TM,
+                            MaybeAlign StackAlignOverride,
+                            unsigned PreferVectorWidthOverride,
+-                           unsigned RequiredVectorWidth)
++                           unsigned RequiredVectorWidth, bool SoftFloatABI)
+     : X86GenSubtargetInfo(TT, CPU, TuneCPU, FS),
+       PICStyle(PICStyles::Style::None), TM(TM), TargetTriple(TT),
+       StackAlignOverride(StackAlignOverride),
+       PreferVectorWidthOverride(PreferVectorWidthOverride),
+-      RequiredVectorWidth(RequiredVectorWidth),
++      RequiredVectorWidth(RequiredVectorWidth), SoftFloatABI(SoftFloatABI),
+       InstrInfo(initializeSubtargetDependencies(CPU, TuneCPU, FS)),
+       TLInfo(TM, *this), FrameLowering(*this, getStackAlignment()) {
+   // Determine the PICStyle based on the target selected.
+diff --git a/llvm/lib/Target/X86/X86Subtarget.h b/llvm/lib/Target/X86/X86Subtarget.h
+index 6cfea5645..e6becabc2 100644
+--- a/llvm/lib/Target/X86/X86Subtarget.h
++++ b/llvm/lib/Target/X86/X86Subtarget.h
+@@ -102,6 +102,9 @@ class X86Subtarget final : public X86GenSubtargetInfo {
+   /// Required vector width from function attribute.
+   unsigned RequiredVectorWidth;
+ 
++  /// The module's float ABI is soft.
++  bool SoftFloatABI;
++
+   bool HasUserReservedRegisters;
+ 
+   X86SelectionDAGInfo TSInfo;
+@@ -117,8 +120,8 @@ public:
+   ///
+   X86Subtarget(const Triple &TT, StringRef CPU, StringRef TuneCPU, StringRef FS,
+                const X86TargetMachine &TM, MaybeAlign StackAlignOverride,
+-               unsigned PreferVectorWidthOverride,
+-               unsigned RequiredVectorWidth);
++               unsigned PreferVectorWidthOverride, unsigned RequiredVectorWidth,
++               bool SoftFloatABI);
+   ~X86Subtarget() override;
+ 
+   const X86TargetLowering *getTargetLowering() const override {
+@@ -232,6 +235,17 @@ public:
+   unsigned getPreferVectorWidth() const { return PreferVectorWidth; }
+   unsigned getRequiredVectorWidth() const { return RequiredVectorWidth; }
+ 
++  /// Whether calls pass floating-point and vector values in general-purpose
++  /// registers. This follows the module's float ABI, not the function's
++  /// features, so a function that uses SSE or AVX internally still calls and
++  /// is called the same way as one built without them. A soft-float subtarget
++  /// passes them the same way. Only x86-64 ELF targets take this from the
++  /// module: IAMCU already asks for this float ABI and defines its own
++  /// convention.
++  bool useSoftFloatABI() const {
++    return SoftFloatABI && is64Bit() && TargetTriple.isOSBinFormatELF();
++  }
++
+   // Helper functions to determine when we should allow widening to 512-bit
+   // during codegen.
+   // TODO: Currently we're always allowing widening on CPUs without VLX,
+diff --git a/llvm/lib/Target/X86/X86TargetMachine.cpp b/llvm/lib/Target/X86/X86TargetMachine.cpp
+index 932669b5c..e032168ca 100644
+--- a/llvm/lib/Target/X86/X86TargetMachine.cpp
++++ b/llvm/lib/Target/X86/X86TargetMachine.cpp
+@@ -263,6 +263,15 @@ X86TargetMachine::getSubtargetImpl(const Function &F) const {
+     }
+   }
+ 
++  // LLVM 23 has no float-abi module flag accessor; read the flag directly and
++  // fall back to the target options, which is how rustc passes it here.
++  bool SoftFloatABI = Options.FloatABIType == FloatABI::Soft;
++  if (auto *MD = dyn_cast_or_null<MDString>(
++          F.getParent()->getModuleFlag("float-abi")))
++    SoftFloatABI = MD->getString() == "soft";
++  if (SoftFloatABI)
++    Key += "fsoft";
++
+   // Add CPU to the Key.
+   Key += CPU;
+ 
+@@ -294,7 +303,7 @@ X86TargetMachine::getSubtargetImpl(const Function &F) const {
+     I = std::make_unique<X86Subtarget>(
+         TargetTriple, CPU, TuneCPU, FS, *this,
+         MaybeAlign(F.getParent()->getOverrideStackAlignment()),
+-        PreferVectorWidthOverride, RequiredVectorWidth);
++        PreferVectorWidthOverride, RequiredVectorWidth, SoftFloatABI);
+   }
+   return I.get();
+ }
+diff --git a/llvm/test/CodeGen/AArch64/soft-float-abi-gisel.ll b/llvm/test/CodeGen/AArch64/soft-float-abi-gisel.ll
+new file mode 100644
+index 000000000..41322dd60
+--- /dev/null
++++ b/llvm/test/CodeGen/AArch64/soft-float-abi-gisel.ll
+@@ -0,0 +1,21 @@
++; RUN: llc -mtriple=aarch64-none-elf -O0 -global-isel -global-isel-abort=2 < %s 2>&1 | FileCheck %s
++
++; GlobalISel does not implement the soft float ABI, so it hands every function
++; back to SelectionDAG instead of passing values in FP registers.
++
++; CHECK: warning: Instruction selection used fallback path for add_f32
++define float @add_f32(float %a, float %b) nounwind {
++  %r = fadd float %a, %b
++  ret float %r
++}
++
++declare void @take(float)
++
++; CHECK: warning: Instruction selection used fallback path for call_f32
++define void @call_f32(float %a) nounwind {
++  call void @take(float %a)
++  ret void
++}
++
++!llvm.module.flags = !{!0}
++!0 = !{i32 1, !"float-abi", !"soft"}
+diff --git a/llvm/test/CodeGen/AArch64/soft-float-abi-neon.ll b/llvm/test/CodeGen/AArch64/soft-float-abi-neon.ll
+new file mode 100644
+index 000000000..1bd92a09b
+--- /dev/null
++++ b/llvm/test/CodeGen/AArch64/soft-float-abi-neon.ll
+@@ -0,0 +1,555 @@
++; NOTE: Assertions have been autogenerated by utils/update_llc_test_checks.py
++; RUN: llc -mtriple=aarch64-none-elf < %s | FileCheck %s
++; RUN: llc -mtriple=aarch64-none-elf -O0 < %s | FileCheck %s --check-prefix=O0
++; RUN: llc -mtriple=aarch64_be-none-elf < %s | FileCheck %s --check-prefix=BE
++
++; With the "float-abi" module flag set to "soft", floating-point and vector
++; values cross calls in general-purpose registers. A function may still enable
++; FP and Advanced SIMD for its own use: that changes how it computes, not how
++; it is called. #0 has no FP registers at all, as a kernel is built; #1 uses
++; Advanced SIMD.
++
++define float @add_f32(float %a, float %b) #1 {
++; CHECK-LABEL: add_f32:
++; CHECK:       // %bb.0:
++; CHECK-NEXT:    fmov s0, w1
++; CHECK-NEXT:    fmov s1, w0
++; CHECK-NEXT:    fadd s0, s1, s0
++; CHECK-NEXT:    fmov w0, s0
++; CHECK-NEXT:    ret
++;
++; O0-LABEL: add_f32:
++; O0:       // %bb.0:
++; O0-NEXT:    fmov s1, w1
++; O0-NEXT:    fmov s0, w0
++; O0-NEXT:    fadd s0, s0, s1
++; O0-NEXT:    fmov w0, s0
++; O0-NEXT:    ret
++;
++; BE-LABEL: add_f32:
++; BE:       // %bb.0:
++; BE-NEXT:    fmov s0, w1
++; BE-NEXT:    fmov s1, w0
++; BE-NEXT:    fadd s0, s1, s0
++; BE-NEXT:    fmov w0, s0
++; BE-NEXT:    ret
++  %r = fadd float %a, %b
++  ret float %r
++}
++
++define double @add_f64(double %a, double %b) #1 {
++; CHECK-LABEL: add_f64:
++; CHECK:       // %bb.0:
++; CHECK-NEXT:    fmov d0, x1
++; CHECK-NEXT:    fmov d1, x0
++; CHECK-NEXT:    fadd d0, d1, d0
++; CHECK-NEXT:    fmov x0, d0
++; CHECK-NEXT:    ret
++;
++; O0-LABEL: add_f64:
++; O0:       // %bb.0:
++; O0-NEXT:    fmov d1, x1
++; O0-NEXT:    fmov d0, x0
++; O0-NEXT:    fadd d0, d0, d1
++; O0-NEXT:    fmov x0, d0
++; O0-NEXT:    ret
++;
++; BE-LABEL: add_f64:
++; BE:       // %bb.0:
++; BE-NEXT:    fmov d0, x1
++; BE-NEXT:    fmov d1, x0
++; BE-NEXT:    fadd d0, d1, d0
++; BE-NEXT:    fmov x0, d0
++; BE-NEXT:    ret
++  %r = fadd double %a, %b
++  ret double %r
++}
++
++define float @call_add_f32(float %a) #0 {
++; CHECK-LABEL: call_add_f32:
++; CHECK:       // %bb.0:
++; CHECK-NEXT:    str x30, [sp, #-16]! // 8-byte Folded Spill
++; CHECK-NEXT:    mov w1, w0
++; CHECK-NEXT:    bl add_f32
++; CHECK-NEXT:    ldr x30, [sp], #16 // 8-byte Folded Reload
++; CHECK-NEXT:    ret
++;
++; O0-LABEL: call_add_f32:
++; O0:       // %bb.0:
++; O0-NEXT:    str x30, [sp, #-16]! // 8-byte Folded Spill
++; O0-NEXT:    mov w1, w0
++; O0-NEXT:    mov w0, w1
++; O0-NEXT:    bl add_f32
++; O0-NEXT:    ldr x30, [sp], #16 // 8-byte Folded Reload
++; O0-NEXT:    ret
++;
++; BE-LABEL: call_add_f32:
++; BE:       // %bb.0:
++; BE-NEXT:    str x30, [sp, #-16]! // 8-byte Folded Spill
++; BE-NEXT:    mov w1, w0
++; BE-NEXT:    bl add_f32
++; BE-NEXT:    ldr x30, [sp], #16 // 8-byte Folded Reload
++; BE-NEXT:    ret
++  %r = call float @add_f32(float %a, float %a)
++  ret float %r
++}
++
++define half @ret_half(half %a, half %b) #1 {
++; CHECK-LABEL: ret_half:
++; CHECK:       // %bb.0:
++; CHECK-NEXT:    mov w0, w1
++; CHECK-NEXT:    ret
++;
++; O0-LABEL: ret_half:
++; O0:       // %bb.0:
++; O0-NEXT:    mov w0, w1
++; O0-NEXT:    ret
++;
++; BE-LABEL: ret_half:
++; BE:       // %bb.0:
++; BE-NEXT:    mov w0, w1
++; BE-NEXT:    ret
++  ret half %b
++}
++
++define bfloat @ret_bfloat(bfloat %a, bfloat %b) #1 {
++; CHECK-LABEL: ret_bfloat:
++; CHECK:       // %bb.0:
++; CHECK-NEXT:    mov w0, w1
++; CHECK-NEXT:    ret
++;
++; O0-LABEL: ret_bfloat:
++; O0:       // %bb.0:
++; O0-NEXT:    mov w0, w1
++; O0-NEXT:    ret
++;
++; BE-LABEL: ret_bfloat:
++; BE:       // %bb.0:
++; BE-NEXT:    mov w0, w1
++; BE-NEXT:    ret
++  ret bfloat %b
++}
++
++define fp128 @ret_fp128(i64 %a, fp128 %b) #1 {
++; CHECK-LABEL: ret_fp128:
++; CHECK:       // %bb.0:
++; CHECK-NEXT:    mov x1, x3
++; CHECK-NEXT:    mov x0, x2
++; CHECK-NEXT:    ret
++;
++; O0-LABEL: ret_fp128:
++; O0:       // %bb.0:
++; O0-NEXT:    mov x1, x3
++; O0-NEXT:    mov x0, x2
++; O0-NEXT:    ret
++;
++; BE-LABEL: ret_fp128:
++; BE:       // %bb.0:
++; BE-NEXT:    mov x1, x3
++; BE-NEXT:    mov x0, x2
++; BE-NEXT:    ret
++  ret fp128 %b
++}
++
++; A libcall made after type legalization follows the same convention.
++define fp128 @libcall_fp128(fp128 %a, fp128 %b) #1 {
++; CHECK-LABEL: libcall_fp128:
++; CHECK:       // %bb.0:
++; CHECK-NEXT:    sub sp, sp, #112
++; CHECK-NEXT:    stp x1, x30, [sp, #88] // 8-byte Folded Spill
++; CHECK-NEXT:    stp x2, x3, [sp, #64]
++; CHECK-NEXT:    str x0, [sp, #80]
++; CHECK-NEXT:    ldp q1, q0, [sp, #64]
++; CHECK-NEXT:    stp q1, q0, [sp, #16]
++; CHECK-NEXT:    ldp x0, x1, [sp, #32]
++; CHECK-NEXT:    ldp x2, x3, [sp, #16]
++; CHECK-NEXT:    bl __addtf3
++; CHECK-NEXT:    stp x0, x1, [sp]
++; CHECK-NEXT:    ldr x30, [sp, #96] // 8-byte Reload
++; CHECK-NEXT:    ldr q0, [sp]
++; CHECK-NEXT:    str q0, [sp, #48]
++; CHECK-NEXT:    ldp x0, x1, [sp, #48]
++; CHECK-NEXT:    add sp, sp, #112
++; CHECK-NEXT:    ret
++;
++; O0-LABEL: libcall_fp128:
++; O0:       // %bb.0:
++; O0-NEXT:    sub sp, sp, #112
++; O0-NEXT:    str x30, [sp, #96] // 8-byte Spill
++; O0-NEXT:    str x3, [sp, #72]
++; O0-NEXT:    str x2, [sp, #64]
++; O0-NEXT:    str x1, [sp, #88]
++; O0-NEXT:    str x0, [sp, #80]
++; O0-NEXT:    ldr q0, [sp, #64]
++; O0-NEXT:    ldr q1, [sp, #80]
++; O0-NEXT:    str q1, [sp, #32]
++; O0-NEXT:    str q0, [sp, #16]
++; O0-NEXT:    ldr x0, [sp, #32]
++; O0-NEXT:    ldr x1, [sp, #40]
++; O0-NEXT:    ldr x2, [sp, #16]
++; O0-NEXT:    ldr x3, [sp, #24]
++; O0-NEXT:    bl __addtf3
++; O0-NEXT:    str x1, [sp, #8]
++; O0-NEXT:    str x0, [sp]
++; O0-NEXT:    ldr q0, [sp]
++; O0-NEXT:    str q0, [sp, #48]
++; O0-NEXT:    ldr x0, [sp, #48]
++; O0-NEXT:    ldr x1, [sp, #56]
++; O0-NEXT:    ldr x30, [sp, #96] // 8-byte Reload
++; O0-NEXT:    add sp, sp, #112
++; O0-NEXT:    ret
++;
++; BE-LABEL: libcall_fp128:
++; BE:       // %bb.0:
++; BE-NEXT:    sub sp, sp, #112
++; BE-NEXT:    stp x1, x30, [sp, #88] // 8-byte Folded Spill
++; BE-NEXT:    stp x2, x3, [sp, #64]
++; BE-NEXT:    str x0, [sp, #80]
++; BE-NEXT:    ldp q1, q0, [sp, #64]
++; BE-NEXT:    stp q1, q0, [sp, #16]
++; BE-NEXT:    ldp x0, x1, [sp, #32]
++; BE-NEXT:    ldp x2, x3, [sp, #16]
++; BE-NEXT:    bl __addtf3
++; BE-NEXT:    stp x0, x1, [sp]
++; BE-NEXT:    ldr x30, [sp, #96] // 8-byte Reload
++; BE-NEXT:    ldr q0, [sp]
++; BE-NEXT:    str q0, [sp, #48]
++; BE-NEXT:    ldp x0, x1, [sp, #48]
++; BE-NEXT:    add sp, sp, #112
++; BE-NEXT:    ret
++  %r = fadd fp128 %a, %b
++  ret fp128 %r
++}
++
++define <4 x i32> @add_v4i32(<4 x i32> %a, <4 x i32> %b) #1 {
++; CHECK-LABEL: add_v4i32:
++; CHECK:       // %bb.0:
++; CHECK-NEXT:    fmov s0, w4
++; CHECK-NEXT:    fmov s1, w0
++; CHECK-NEXT:    mov v0.s[1], w5
++; CHECK-NEXT:    mov v1.s[1], w1
++; CHECK-NEXT:    mov v0.s[2], w6
++; CHECK-NEXT:    mov v1.s[2], w2
++; CHECK-NEXT:    mov v0.s[3], w7
++; CHECK-NEXT:    mov v1.s[3], w3
++; CHECK-NEXT:    add v0.4s, v1.4s, v0.4s
++; CHECK-NEXT:    mov w1, v0.s[1]
++; CHECK-NEXT:    mov w2, v0.s[2]
++; CHECK-NEXT:    mov w3, v0.s[3]
++; CHECK-NEXT:    fmov w0, s0
++; CHECK-NEXT:    ret
++;
++; O0-LABEL: add_v4i32:
++; O0:       // %bb.0:
++; O0-NEXT:    fmov s0, w4
++; O0-NEXT:    // implicit-def: $q1
++; O0-NEXT:    fmov s1, s0
++; O0-NEXT:    mov v1.s[1], w5
++; O0-NEXT:    mov v1.s[2], w6
++; O0-NEXT:    mov v1.s[3], w7
++; O0-NEXT:    fmov s2, w0
++; O0-NEXT:    // implicit-def: $q0
++; O0-NEXT:    fmov s0, s2
++; O0-NEXT:    mov v0.s[1], w1
++; O0-NEXT:    mov v0.s[2], w2
++; O0-NEXT:    mov v0.s[3], w3
++; O0-NEXT:    add v0.4s, v0.4s, v1.4s
++; O0-NEXT:    fmov w0, s0
++; O0-NEXT:    mov w1, v0.s[1]
++; O0-NEXT:    mov w2, v0.s[2]
++; O0-NEXT:    mov w3, v0.s[3]
++; O0-NEXT:    ret
++;
++; BE-LABEL: add_v4i32:
++; BE:       // %bb.0:
++; BE-NEXT:    fmov s0, w4
++; BE-NEXT:    fmov s1, w0
++; BE-NEXT:    mov v0.s[1], w5
++; BE-NEXT:    mov v1.s[1], w1
++; BE-NEXT:    mov v0.s[2], w6
++; BE-NEXT:    mov v1.s[2], w2
++; BE-NEXT:    mov v0.s[3], w7
++; BE-NEXT:    mov v1.s[3], w3
++; BE-NEXT:    add v0.4s, v1.4s, v0.4s
++; BE-NEXT:    mov w1, v0.s[1]
++; BE-NEXT:    mov w2, v0.s[2]
++; BE-NEXT:    mov w3, v0.s[3]
++; BE-NEXT:    fmov w0, s0
++; BE-NEXT:    ret
++  %r = add <4 x i32> %a, %b
++  ret <4 x i32> %r
++}
++
++define <4 x float> @add_v4f32(<4 x float> %a, <4 x float> %b) #1 {
++; CHECK-LABEL: add_v4f32:
++; CHECK:       // %bb.0:
++; CHECK-NEXT:    fmov s0, w5
++; CHECK-NEXT:    fmov s1, w4
++; CHECK-NEXT:    fmov s2, w1
++; CHECK-NEXT:    fmov s3, w0
++; CHECK-NEXT:    mov v1.s[1], v0.s[0]
++; CHECK-NEXT:    fmov s0, w6
++; CHECK-NEXT:    mov v3.s[1], v2.s[0]
++; CHECK-NEXT:    fmov s2, w2
++; CHECK-NEXT:    mov v1.s[2], v0.s[0]
++; CHECK-NEXT:    fmov s0, w7
++; CHECK-NEXT:    mov v3.s[2], v2.s[0]
++; CHECK-NEXT:    fmov s2, w3
++; CHECK-NEXT:    mov v1.s[3], v0.s[0]
++; CHECK-NEXT:    mov v3.s[3], v2.s[0]
++; CHECK-NEXT:    fadd v0.4s, v3.4s, v1.4s
++; CHECK-NEXT:    mov s1, v0.s[1]
++; CHECK-NEXT:    mov s2, v0.s[2]
++; CHECK-NEXT:    mov s3, v0.s[3]
++; CHECK-NEXT:    fmov w0, s0
++; CHECK-NEXT:    fmov w1, s1
++; CHECK-NEXT:    fmov w2, s2
++; CHECK-NEXT:    fmov w3, s3
++; CHECK-NEXT:    ret
++;
++; O0-LABEL: add_v4f32:
++; O0:       // %bb.0:
++; O0-NEXT:    fmov s1, w5
++; O0-NEXT:    // implicit-def: $q0
++; O0-NEXT:    fmov s0, s1
++; O0-NEXT:    fmov s2, w4
++; O0-NEXT:    // implicit-def: $q1
++; O0-NEXT:    fmov s1, s2
++; O0-NEXT:    mov v1.s[1], v0.s[0]
++; O0-NEXT:    fmov s2, w6
++; O0-NEXT:    // implicit-def: $q0
++; O0-NEXT:    fmov s0, s2
++; O0-NEXT:    mov v1.s[2], v0.s[0]
++; O0-NEXT:    fmov s2, w7
++; O0-NEXT:    // implicit-def: $q0
++; O0-NEXT:    fmov s0, s2
++; O0-NEXT:    mov v1.s[3], v0.s[0]
++; O0-NEXT:    fmov s0, w1
++; O0-NEXT:    // implicit-def: $q2
++; O0-NEXT:    fmov s2, s0
++; O0-NEXT:    fmov s3, w0
++; O0-NEXT:    // implicit-def: $q0
++; O0-NEXT:    fmov s0, s3
++; O0-NEXT:    mov v0.s[1], v2.s[0]
++; O0-NEXT:    fmov s3, w2
++; O0-NEXT:    // implicit-def: $q2
++; O0-NEXT:    fmov s2, s3
++; O0-NEXT:    mov v0.s[2], v2.s[0]
++; O0-NEXT:    fmov s3, w3
++; O0-NEXT:    // implicit-def: $q2
++; O0-NEXT:    fmov s2, s3
++; O0-NEXT:    mov v0.s[3], v2.s[0]
++; O0-NEXT:    fadd v0.4s, v0.4s, v1.4s
++; O0-NEXT:    fmov s1, s0
++; O0-NEXT:    fmov w0, s1
++; O0-NEXT:    mov s1, v0.s[1]
++; O0-NEXT:    fmov w1, s1
++; O0-NEXT:    mov s1, v0.s[2]
++; O0-NEXT:    fmov w2, s1
++; O0-NEXT:    mov s0, v0.s[3]
++; O0-NEXT:    fmov w3, s0
++; O0-NEXT:    ret
++;
++; BE-LABEL: add_v4f32:
++; BE:       // %bb.0:
++; BE-NEXT:    fmov s0, w5
++; BE-NEXT:    fmov s1, w4
++; BE-NEXT:    fmov s2, w1
++; BE-NEXT:    fmov s3, w0
++; BE-NEXT:    mov v1.s[1], v0.s[0]
++; BE-NEXT:    fmov s0, w6
++; BE-NEXT:    mov v3.s[1], v2.s[0]
++; BE-NEXT:    fmov s2, w2
++; BE-NEXT:    mov v1.s[2], v0.s[0]
++; BE-NEXT:    fmov s0, w7
++; BE-NEXT:    mov v3.s[2], v2.s[0]
++; BE-NEXT:    fmov s2, w3
++; BE-NEXT:    mov v1.s[3], v0.s[0]
++; BE-NEXT:    mov v3.s[3], v2.s[0]
++; BE-NEXT:    fadd v0.4s, v3.4s, v1.4s
++; BE-NEXT:    mov s1, v0.s[1]
++; BE-NEXT:    mov s2, v0.s[2]
++; BE-NEXT:    mov s3, v0.s[3]
++; BE-NEXT:    fmov w0, s0
++; BE-NEXT:    fmov w1, s1
++; BE-NEXT:    fmov w2, s2
++; BE-NEXT:    fmov w3, s3
++; BE-NEXT:    ret
++  %r = fadd <4 x float> %a, %b
++  ret <4 x float> %r
++}
++
++define <2 x double> @ret_v2f64(<2 x double> %a) #1 {
++; CHECK-LABEL: ret_v2f64:
++; CHECK:       // %bb.0:
++; CHECK-NEXT:    ret
++;
++; O0-LABEL: ret_v2f64:
++; O0:       // %bb.0:
++; O0-NEXT:    ret
++;
++; BE-LABEL: ret_v2f64:
++; BE:       // %bb.0:
++; BE-NEXT:    ret
++  ret <2 x double> %a
++}
++
++define <3 x float> @ret_v3f32(<3 x float> %a) #1 {
++; CHECK-LABEL: ret_v3f32:
++; CHECK:       // %bb.0:
++; CHECK-NEXT:    ret
++;
++; O0-LABEL: ret_v3f32:
++; O0:       // %bb.0:
++; O0-NEXT:    ret
++;
++; BE-LABEL: ret_v3f32:
++; BE:       // %bb.0:
++; BE-NEXT:    ret
++  ret <3 x float> %a
++}
++
++define <1 x double> @ret_v1f64(<1 x double> %a) #1 {
++; CHECK-LABEL: ret_v1f64:
++; CHECK:       // %bb.0:
++; CHECK-NEXT:    ret
++;
++; O0-LABEL: ret_v1f64:
++; O0:       // %bb.0:
++; O0-NEXT:    ret
++;
++; BE-LABEL: ret_v1f64:
++; BE:       // %bb.0:
++; BE-NEXT:    ret
++  ret <1 x double> %a
++}
++
++; A homogeneous aggregate is just as much a set of GPR values.
++define [4 x float] @ret_hfa([4 x float] %a) #1 {
++; CHECK-LABEL: ret_hfa:
++; CHECK:       // %bb.0:
++; CHECK-NEXT:    ret
++;
++; O0-LABEL: ret_hfa:
++; O0:       // %bb.0:
++; O0-NEXT:    ret
++;
++; BE-LABEL: ret_hfa:
++; BE:       // %bb.0:
++; BE-NEXT:    ret
++  ret [4 x float] %a
++}
++
++declare void @variadic(i32, ...)
++
++define void @call_variadic(double %d) #1 {
++; CHECK-LABEL: call_variadic:
++; CHECK:       // %bb.0:
++; CHECK-NEXT:    str x30, [sp, #-16]! // 8-byte Folded Spill
++; CHECK-NEXT:    mov x1, x0
++; CHECK-NEXT:    mov w0, #1 // =0x1
++; CHECK-NEXT:    bl variadic
++; CHECK-NEXT:    ldr x30, [sp], #16 // 8-byte Folded Reload
++; CHECK-NEXT:    ret
++;
++; O0-LABEL: call_variadic:
++; O0:       // %bb.0:
++; O0-NEXT:    str x30, [sp, #-16]! // 8-byte Folded Spill
++; O0-NEXT:    mov x1, x0
++; O0-NEXT:    mov w0, #1 // =0x1
++; O0-NEXT:    bl variadic
++; O0-NEXT:    ldr x30, [sp], #16 // 8-byte Folded Reload
++; O0-NEXT:    ret
++;
++; BE-LABEL: call_variadic:
++; BE:       // %bb.0:
++; BE-NEXT:    str x30, [sp, #-16]! // 8-byte Folded Spill
++; BE-NEXT:    mov x1, x0
++; BE-NEXT:    mov w0, #1 // =0x1
++; BE-NEXT:    bl variadic
++; BE-NEXT:    ldr x30, [sp], #16 // 8-byte Folded Reload
++; BE-NEXT:    ret
++  call void (i32, ...) @variadic(i32 1, double %d)
++  ret void
++}
++
++; A variadic function saves no FP registers.
++define void @va_start_only(i32 %n, ...) #1 {
++; CHECK-LABEL: va_start_only:
++; CHECK:       // %bb.0:
++; CHECK-NEXT:    sub sp, sp, #112
++; CHECK-NEXT:    add x8, sp, #112
++; CHECK-NEXT:    add x9, sp, #8
++; CHECK-NEXT:    add x0, sp, #64
++; CHECK-NEXT:    add x9, x9, #56
++; CHECK-NEXT:    stp x7, x8, [sp, #56]
++; CHECK-NEXT:    mov w8, #-56 // =0xffffffc8
++; CHECK-NEXT:    stp x1, x2, [sp, #8]
++; CHECK-NEXT:    stp x3, x4, [sp, #24]
++; CHECK-NEXT:    stp x5, x6, [sp, #40]
++; CHECK-NEXT:    str x9, [sp, #72]
++; CHECK-NEXT:    stp x8, x30, [sp, #88] // 8-byte Folded Spill
++; CHECK-NEXT:    bl use
++; CHECK-NEXT:    ldr x30, [sp, #96] // 8-byte Reload
++; CHECK-NEXT:    add sp, sp, #112
++; CHECK-NEXT:    ret
++;
++; O0-LABEL: va_start_only:
++; O0:       // %bb.0:
++; O0-NEXT:    sub sp, sp, #112
++; O0-NEXT:    str x30, [sp, #96] // 8-byte Spill
++; O0-NEXT:    str x7, [sp, #56]
++; O0-NEXT:    str x6, [sp, #48]
++; O0-NEXT:    str x5, [sp, #40]
++; O0-NEXT:    str x4, [sp, #32]
++; O0-NEXT:    str x3, [sp, #24]
++; O0-NEXT:    str x2, [sp, #16]
++; O0-NEXT:    str x1, [sp, #8]
++; O0-NEXT:    mov w8, wzr
++; O0-NEXT:    str w8, [sp, #92]
++; O0-NEXT:    mov w8, #-56 // =0xffffffc8
++; O0-NEXT:    str w8, [sp, #88]
++; O0-NEXT:    add x8, sp, #8
++; O0-NEXT:    add x8, x8, #56
++; O0-NEXT:    str x8, [sp, #72]
++; O0-NEXT:    add x8, sp, #112
++; O0-NEXT:    str x8, [sp, #64]
++; O0-NEXT:    add x0, sp, #64
++; O0-NEXT:    bl use
++; O0-NEXT:    ldr x30, [sp, #96] // 8-byte Reload
++; O0-NEXT:    add sp, sp, #112
++; O0-NEXT:    ret
++;
++; BE-LABEL: va_start_only:
++; BE:       // %bb.0:
++; BE-NEXT:    sub sp, sp, #112
++; BE-NEXT:    mov x8, #281234458542080 // =0xffc800000000
++; BE-NEXT:    add x9, sp, #112
++; BE-NEXT:    add x0, sp, #64
++; BE-NEXT:    movk x8, #65535, lsl #48
++; BE-NEXT:    stp x1, x2, [sp, #8]
++; BE-NEXT:    stp x8, x30, [sp, #88] // 8-byte Folded Spill
++; BE-NEXT:    add x8, sp, #8
++; BE-NEXT:    add x8, x8, #56
++; BE-NEXT:    stp x3, x4, [sp, #24]
++; BE-NEXT:    stp x5, x6, [sp, #40]
++; BE-NEXT:    stp x7, x9, [sp, #56]
++; BE-NEXT:    str x8, [sp, #72]
++; BE-NEXT:    bl use
++; BE-NEXT:    ldr x30, [sp, #96] // 8-byte Reload
++; BE-NEXT:    add sp, sp, #112
++; BE-NEXT:    ret
++  %ap = alloca [32 x i8], align 8
++  call void @llvm.va_start.p0(ptr %ap)
++  call void @use(ptr %ap)
++  call void @llvm.va_end.p0(ptr %ap)
++  ret void
++}
++
++declare void @use(ptr)
++
++attributes #0 = { nounwind "target-features"="-fp-armv8,-neon" }
++attributes #1 = { nounwind "target-features"="+neon" }
++
++!llvm.module.flags = !{!0}
++!0 = !{i32 1, !"float-abi", !"soft"}
+diff --git a/llvm/test/CodeGen/AArch64/soft-float-abi-sve.ll b/llvm/test/CodeGen/AArch64/soft-float-abi-sve.ll
+new file mode 100644
+index 000000000..c6a573c3c
+--- /dev/null
++++ b/llvm/test/CodeGen/AArch64/soft-float-abi-sve.ll
+@@ -0,0 +1,53 @@
++; RUN: not llc -mtriple=aarch64-none-elf < %s 2>&1 | FileCheck %s
++
++; Scalable types only fit in SVE registers, and the vector calling conventions
++; are built around FP registers, so a soft float ABI cannot use either. Each
++; function is diagnosed once.
++
++; CHECK: error: {{.*}} in function arg {{.*}}: scalable types cannot be passed or returned under a soft float ABI
++define void @arg(<vscale x 4 x i32> %a) #0 {
++  ret void
++}
++
++; CHECK: error: {{.*}} in function ret {{.*}}: scalable types cannot be passed or returned under a soft float ABI
++define <vscale x 4 x i32> @ret() #0 {
++  ret <vscale x 4 x i32> zeroinitializer
++}
++
++declare void @take(<vscale x 4 x i32>)
++
++; CHECK: error: {{.*}} in function call {{.*}}: scalable types cannot be passed or returned under a soft float ABI
++define void @call() #0 {
++  call void @take(<vscale x 4 x i32> zeroinitializer)
++  ret void
++}
++
++declare void @variadic(i32, ...)
++
++; CHECK: error: {{.*}} in function call_variadic {{.*}}: scalable types cannot be passed or returned under a soft float ABI
++define void @call_variadic() #0 {
++  call void (i32, ...) @variadic(i32 1, <vscale x 4 x i32> zeroinitializer)
++  ret void
++}
++
++; CHECK: error: {{.*}} in function svcount {{.*}}: scalable types cannot be passed or returned under a soft float ABI
++define void @svcount(target("aarch64.svcount") %c) #1 {
++  ret void
++}
++
++; CHECK: error: {{.*}} in function vector_pcs {{.*}}: this calling convention is not supported under a soft float ABI
++define aarch64_vector_pcs <4 x float> @vector_pcs(<4 x float> %x) #0 {
++  ret <4 x float> %x
++}
++
++; CHECK: error: {{.*}} in function sve_vector_pcs {{.*}}: this calling convention is not supported under a soft float ABI
++; CHECK-NOT: error
++define aarch64_sve_vector_pcs void @sve_vector_pcs() #0 {
++  ret void
++}
++
++attributes #0 = { "target-features"="+sve" }
++attributes #1 = { "target-features"="+sve2p1" }
++
++!llvm.module.flags = !{!0}
++!0 = !{i32 1, !"float-abi", !"soft"}
+diff --git a/llvm/test/CodeGen/AArch64/soft-float-abi-varargs.ll b/llvm/test/CodeGen/AArch64/soft-float-abi-varargs.ll
+new file mode 100644
+index 000000000..10d9a21d0
+--- /dev/null
++++ b/llvm/test/CodeGen/AArch64/soft-float-abi-varargs.ll
+@@ -0,0 +1,108 @@
++; NOTE: Assertions have been autogenerated by utils/update_llc_test_checks.py UTC_ARGS: --version 6
++; RUN: llc -mtriple=aarch64-none-elf < %s | FileCheck %s
++; RUN: llc -mtriple=aarch64-none-elf -O0 < %s | FileCheck %s --check-prefix=O0
++
++; Under the soft float ABI, variadic FP arguments are passed in GPRs, and a
++; variadic musttail forwards only GPRs, also from a function without FP
++; registers.
++
++declare void @variadic(i32, ...)
++
++define void @call_variadic(double %d, fp128 %q) #0 {
++; CHECK-LABEL: call_variadic:
++; CHECK:       // %bb.0:
++; CHECK-NEXT:    str x30, [sp, #-16]! // 8-byte Folded Spill
++; CHECK-NEXT:    mov x1, x0
++; CHECK-NEXT:    mov w0, #1 // =0x1
++; CHECK-NEXT:    bl variadic
++; CHECK-NEXT:    ldr x30, [sp], #16 // 8-byte Folded Reload
++; CHECK-NEXT:    ret
++;
++; O0-LABEL: call_variadic:
++; O0:       // %bb.0:
++; O0-NEXT:    str x30, [sp, #-16]! // 8-byte Folded Spill
++; O0-NEXT:    mov x1, x0
++; O0-NEXT:    mov w0, #1 // =0x1
++; O0-NEXT:    bl variadic
++; O0-NEXT:    ldr x30, [sp], #16 // 8-byte Folded Reload
++; O0-NEXT:    ret
++  call void (i32, ...) @variadic(i32 1, double %d, fp128 %q)
++  ret void
++}
++
++declare void @next(ptr, ...)
++
++define void @forward(ptr %p, ...) #0 {
++; CHECK-LABEL: forward:
++; CHECK:       // %bb.0:
++; CHECK-NEXT:    b next
++;
++; O0-LABEL: forward:
++; O0:       // %bb.0:
++; O0-NEXT:    b next
++  musttail call void (ptr, ...) @next(ptr %p, ...)
++  ret void
++}
++
++define void @forward_no_fp(ptr %p, ...) #1 {
++; CHECK-LABEL: forward_no_fp:
++; CHECK:       // %bb.0:
++; CHECK-NEXT:    b next
++;
++; O0-LABEL: forward_no_fp:
++; O0:       // %bb.0:
++; O0-NEXT:    b next
++  musttail call void (ptr, ...) @next(ptr %p, ...)
++  ret void
++}
++
++; Libcalls made while lowering fp128 operations pass it in GPRs too.
++define i1 @fcmp_f128(fp128 %a, fp128 %b) #0 {
++; CHECK-LABEL: fcmp_f128:
++; CHECK:       // %bb.0:
++; CHECK-NEXT:    sub sp, sp, #80
++; CHECK-NEXT:    stp x1, x30, [sp, #56] // 8-byte Folded Spill
++; CHECK-NEXT:    stp x2, x3, [sp, #32]
++; CHECK-NEXT:    str x0, [sp, #48]
++; CHECK-NEXT:    ldp q1, q0, [sp, #32]
++; CHECK-NEXT:    stp q1, q0, [sp]
++; CHECK-NEXT:    ldp x0, x1, [sp, #16]
++; CHECK-NEXT:    ldp x2, x3, [sp]
++; CHECK-NEXT:    bl __lttf2
++; CHECK-NEXT:    cmp w0, #0
++; CHECK-NEXT:    ldr x30, [sp, #64] // 8-byte Reload
++; CHECK-NEXT:    cset w0, mi
++; CHECK-NEXT:    add sp, sp, #80
++; CHECK-NEXT:    ret
++;
++; O0-LABEL: fcmp_f128:
++; O0:       // %bb.0:
++; O0-NEXT:    sub sp, sp, #80
++; O0-NEXT:    str x30, [sp, #64] // 8-byte Spill
++; O0-NEXT:    str x3, [sp, #40]
++; O0-NEXT:    str x2, [sp, #32]
++; O0-NEXT:    str x1, [sp, #56]
++; O0-NEXT:    str x0, [sp, #48]
++; O0-NEXT:    ldr q0, [sp, #32]
++; O0-NEXT:    ldr q1, [sp, #48]
++; O0-NEXT:    str q1, [sp, #16]
++; O0-NEXT:    str q0, [sp]
++; O0-NEXT:    ldr x0, [sp, #16]
++; O0-NEXT:    ldr x1, [sp, #24]
++; O0-NEXT:    ldr x2, [sp]
++; O0-NEXT:    ldr x3, [sp, #8]
++; O0-NEXT:    bl __lttf2
++; O0-NEXT:    subs w8, w0, #0
++; O0-NEXT:    cset w0, mi
++; O0-NEXT:    ldr x30, [sp, #64] // 8-byte Reload
++; O0-NEXT:    add sp, sp, #80
++; O0-NEXT:    ret
++  %r = fcmp olt fp128 %a, %b
++  ret i1 %r
++}
++
++attributes #0 = { nounwind "target-features"="+neon" }
++attributes #1 = { nounwind "target-features"="-neon,-fp-armv8" }
++
++!llvm.module.flags = !{!0}
++!0 = !{i32 1, !"float-abi", !"soft"}
+diff --git a/llvm/test/CodeGen/X86/fp-libcall-no-x87.ll b/llvm/test/CodeGen/X86/fp-libcall-no-x87.ll
+new file mode 100644
+index 000000000..a53b70797
+--- /dev/null
++++ b/llvm/test/CodeGen/X86/fp-libcall-no-x87.ll
+@@ -0,0 +1,64 @@
++; NOTE: Assertions have been autogenerated by utils/update_llc_test_checks.py
++; RUN: llc -mtriple=i686-unknown-linux-gnu -mattr=-x87,+sse2 < %s | FileCheck %s
++
++; Without x87 a double is passed and returned in two i32 registers, but with
++; SSE2 it is still a legal type. A libcall created after type legalization must
++; split it without going through the illegal i64.
++
++define double @frem_f64(double %a, double %b) nounwind {
++; CHECK-LABEL: frem_f64:
++; CHECK:       # %bb.0:
++; CHECK-NEXT:    subl $60, %esp
++; CHECK-NEXT:    movsd {{.*#+}} xmm0 = mem[0],zero
++; CHECK-NEXT:    movsd {{.*#+}} xmm1 = mem[0],zero
++; CHECK-NEXT:    movsd %xmm1, {{[0-9]+}}(%esp)
++; CHECK-NEXT:    movl {{[0-9]+}}(%esp), %eax
++; CHECK-NEXT:    movl {{[0-9]+}}(%esp), %ecx
++; CHECK-NEXT:    movl %ecx, {{[0-9]+}}(%esp)
++; CHECK-NEXT:    movl %eax, {{[0-9]+}}(%esp)
++; CHECK-NEXT:    movsd %xmm0, {{[0-9]+}}(%esp)
++; CHECK-NEXT:    movl {{[0-9]+}}(%esp), %eax
++; CHECK-NEXT:    movl {{[0-9]+}}(%esp), %ecx
++; CHECK-NEXT:    movl %ecx, {{[0-9]+}}(%esp)
++; CHECK-NEXT:    movl %eax, (%esp)
++; CHECK-NEXT:    calll fmod
++; CHECK-NEXT:    movl %edx, {{[0-9]+}}(%esp)
++; CHECK-NEXT:    movl %eax, {{[0-9]+}}(%esp)
++; CHECK-NEXT:    movsd {{.*#+}} xmm0 = mem[0],zero
++; CHECK-NEXT:    movsd %xmm0, {{[0-9]+}}(%esp)
++; CHECK-NEXT:    movl {{[0-9]+}}(%esp), %eax
++; CHECK-NEXT:    movl {{[0-9]+}}(%esp), %edx
++; CHECK-NEXT:    addl $60, %esp
++; CHECK-NEXT:    retl
++  %r = frem double %a, %b
++  ret double %r
++}
++
++define double @pow_f64(double %a, double %b) nounwind {
++; CHECK-LABEL: pow_f64:
++; CHECK:       # %bb.0:
++; CHECK-NEXT:    subl $60, %esp
++; CHECK-NEXT:    movsd {{.*#+}} xmm0 = mem[0],zero
++; CHECK-NEXT:    movsd {{.*#+}} xmm1 = mem[0],zero
++; CHECK-NEXT:    movsd %xmm1, {{[0-9]+}}(%esp)
++; CHECK-NEXT:    movl {{[0-9]+}}(%esp), %eax
++; CHECK-NEXT:    movl {{[0-9]+}}(%esp), %ecx
++; CHECK-NEXT:    movl %ecx, {{[0-9]+}}(%esp)
++; CHECK-NEXT:    movl %eax, {{[0-9]+}}(%esp)
++; CHECK-NEXT:    movsd %xmm0, {{[0-9]+}}(%esp)
++; CHECK-NEXT:    movl {{[0-9]+}}(%esp), %eax
++; CHECK-NEXT:    movl {{[0-9]+}}(%esp), %ecx
++; CHECK-NEXT:    movl %ecx, {{[0-9]+}}(%esp)
++; CHECK-NEXT:    movl %eax, (%esp)
++; CHECK-NEXT:    calll pow
++; CHECK-NEXT:    movl %edx, {{[0-9]+}}(%esp)
++; CHECK-NEXT:    movl %eax, {{[0-9]+}}(%esp)
++; CHECK-NEXT:    movsd {{.*#+}} xmm0 = mem[0],zero
++; CHECK-NEXT:    movsd %xmm0, {{[0-9]+}}(%esp)
++; CHECK-NEXT:    movl {{[0-9]+}}(%esp), %eax
++; CHECK-NEXT:    movl {{[0-9]+}}(%esp), %edx
++; CHECK-NEXT:    addl $60, %esp
++; CHECK-NEXT:    retl
++  %r = call double @llvm.pow.f64(double %a, double %b)
++  ret double %r
++}
+diff --git a/llvm/test/CodeGen/X86/soft-float-abi-diag.ll b/llvm/test/CodeGen/X86/soft-float-abi-diag.ll
+new file mode 100644
+index 000000000..d584ff29d
+--- /dev/null
++++ b/llvm/test/CodeGen/X86/soft-float-abi-diag.ll
+@@ -0,0 +1,32 @@
++; RUN: not llc -mtriple=x86_64-unknown-none < %s 2>&1 | FileCheck %s
++
++; Values that only fit in x87 or vector registers, and calling conventions
++; built around them, cannot follow the soft float ABI.
++
++; CHECK: error: {{.*}} in function ret_f80 {{.*}}: x86_fp80 cannot be passed or returned under a soft float ABI
++define x86_fp80 @ret_f80(x86_fp80 %a) #0 {
++  ret x86_fp80 %a
++}
++
++declare void @take_f80(x86_fp80)
++
++; CHECK: error: {{.*}} in function call_f80 {{.*}}: x86_fp80 cannot be passed or returned under a soft float ABI
++define void @call_f80() #0 {
++  call void @take_f80(x86_fp80 0xK3FFF8000000000000000)
++  ret void
++}
++
++; CHECK: error: {{.*}} in function vectorcall {{.*}}: this calling convention is not supported under a soft float ABI
++define x86_vectorcallcc double @vectorcall(double %x) #0 {
++  ret double %x
++}
++
++; CHECK: error: {{.*}} in function ocl {{.*}}: this calling convention is not supported under a soft float ABI
++define intel_ocl_bicc <8 x float> @ocl(<8 x float> %x) #0 {
++  ret <8 x float> %x
++}
++
++attributes #0 = { nounwind "target-features"="+avx2,+x87" }
++
++!llvm.module.flags = !{!0}
++!0 = !{i32 1, !"float-abi", !"soft"}
+diff --git a/llvm/test/CodeGen/X86/soft-float-abi-gisel.ll b/llvm/test/CodeGen/X86/soft-float-abi-gisel.ll
+new file mode 100644
+index 000000000..a61c61fc7
+--- /dev/null
++++ b/llvm/test/CodeGen/X86/soft-float-abi-gisel.ll
+@@ -0,0 +1,21 @@
++; RUN: llc -mtriple=x86_64-unknown-none -O0 -global-isel -global-isel-abort=2 < %s 2>&1 | FileCheck %s
++
++; GlobalISel does not implement the soft float ABI, so it hands every function
++; back to SelectionDAG instead of passing values in FP registers.
++
++; CHECK: warning: Instruction selection used fallback path for add_f32
++define float @add_f32(float %a, float %b) nounwind {
++  %r = fadd float %a, %b
++  ret float %r
++}
++
++declare void @take(float)
++
++; CHECK: warning: Instruction selection used fallback path for call_f32
++define void @call_f32(float %a) nounwind {
++  call void @take(float %a)
++  ret void
++}
++
++!llvm.module.flags = !{!0}
++!0 = !{i32 1, !"float-abi", !"soft"}
+diff --git a/llvm/test/CodeGen/X86/soft-float-abi-varargs.ll b/llvm/test/CodeGen/X86/soft-float-abi-varargs.ll
+new file mode 100644
+index 000000000..93a9cdbcc
+--- /dev/null
++++ b/llvm/test/CodeGen/X86/soft-float-abi-varargs.ll
+@@ -0,0 +1,482 @@
++; NOTE: Assertions have been autogenerated by utils/update_llc_test_checks.py UTC_ARGS: --version 6
++; RUN: llc -mtriple=x86_64-unknown-none < %s | FileCheck %s
++; RUN: llc -mtriple=x86_64-unknown-none -O0 < %s | FileCheck %s --check-prefix=O0
++
++; Under the soft float ABI, fp128 is passed like i128: in two consecutive GPRs
++; or on the stack, never split. Variadic arguments are read back from the GPR
++; save area, a vector element by element, and a variadic musttail forwards only
++; GPRs and AL.
++
++declare void @va_f128(i64, i64, i64, i64, i64, ...)
++
++define void @call_f128(fp128 %x) #0 {
++; CHECK-LABEL: call_f128:
++; CHECK:       # %bb.0:
++; CHECK-NEXT:    pushq %rax
++; CHECK-NEXT:    movq %rsi, %r10
++; CHECK-NEXT:    movq %rdi, %r11
++; CHECK-NEXT:    movl $1, %edi
++; CHECK-NEXT:    movl $2, %esi
++; CHECK-NEXT:    movl $3, %edx
++; CHECK-NEXT:    movl $4, %ecx
++; CHECK-NEXT:    movl $5, %r8d
++; CHECK-NEXT:    movl $7, %r9d
++; CHECK-NEXT:    xorl %eax, %eax
++; CHECK-NEXT:    pushq %r10
++; CHECK-NEXT:    pushq %r11
++; CHECK-NEXT:    callq va_f128@PLT
++; CHECK-NEXT:    addq $16, %rsp
++; CHECK-NEXT:    popq %rax
++; CHECK-NEXT:    retq
++;
++; O0-LABEL: call_f128:
++; O0:       # %bb.0:
++; O0-NEXT:    subq $40, %rsp
++; O0-NEXT:    movq %rsi, {{[0-9]+}}(%rsp)
++; O0-NEXT:    movq %rdi, {{[0-9]+}}(%rsp)
++; O0-NEXT:    vmovaps {{[0-9]+}}(%rsp), %xmm0
++; O0-NEXT:    movq %rsp, %rax
++; O0-NEXT:    movq %rsi, 8(%rax)
++; O0-NEXT:    movq %rdi, (%rax)
++; O0-NEXT:    xorl %eax, %eax
++; O0-NEXT:    # kill: def $al killed $al killed $eax
++; O0-NEXT:    movl $1, %edi
++; O0-NEXT:    movl $2, %esi
++; O0-NEXT:    movl $3, %edx
++; O0-NEXT:    movl $4, %ecx
++; O0-NEXT:    movl $5, %r8d
++; O0-NEXT:    movl $7, %r9d
++; O0-NEXT:    callq va_f128@PLT
++; O0-NEXT:    addq $40, %rsp
++; O0-NEXT:    retq
++  call void (i64, i64, i64, i64, i64, ...) @va_f128(i64 1, i64 2, i64 3, i64 4, i64 5, fp128 %x, i64 7)
++  ret void
++}
++
++define fp128 @read_f128(ptr %ap) #0 {
++; CHECK-LABEL: read_f128:
++; CHECK:       # %bb.0:
++; CHECK-NEXT:    movl (%rdi), %ecx
++; CHECK-NEXT:    cmpl $40, %ecx
++; CHECK-NEXT:    jae .LBB1_2
++; CHECK-NEXT:  # %bb.1:
++; CHECK-NEXT:    movq 16(%rdi), %rax
++; CHECK-NEXT:    addq %rcx, %rax
++; CHECK-NEXT:    addl $16, %ecx
++; CHECK-NEXT:    movl %ecx, (%rdi)
++; CHECK-NEXT:    jmp .LBB1_3
++; CHECK-NEXT:  .LBB1_2:
++; CHECK-NEXT:    movq 8(%rdi), %rax
++; CHECK-NEXT:    addq $15, %rax
++; CHECK-NEXT:    andq $-16, %rax
++; CHECK-NEXT:    leaq 16(%rax), %rcx
++; CHECK-NEXT:    movq %rcx, 8(%rdi)
++; CHECK-NEXT:  .LBB1_3:
++; CHECK-NEXT:    vmovups (%rax), %xmm0
++; CHECK-NEXT:    vmovaps %xmm0, -{{[0-9]+}}(%rsp)
++; CHECK-NEXT:    movq -{{[0-9]+}}(%rsp), %rax
++; CHECK-NEXT:    movq -{{[0-9]+}}(%rsp), %rdx
++; CHECK-NEXT:    retq
++;
++; O0-LABEL: read_f128:
++; O0:       # %bb.0:
++; O0-NEXT:    movq %rdi, {{[-0-9]+}}(%r{{[sb]}}p) # 8-byte Spill
++; O0-NEXT:    movl (%rdi), %eax
++; O0-NEXT:    movl %eax, {{[-0-9]+}}(%r{{[sb]}}p) # 4-byte Spill
++; O0-NEXT:    cmpl $40, %eax
++; O0-NEXT:    jae .LBB1_2
++; O0-NEXT:  # %bb.1:
++; O0-NEXT:    movq {{[-0-9]+}}(%r{{[sb]}}p), %rcx # 8-byte Reload
++; O0-NEXT:    movl {{[-0-9]+}}(%r{{[sb]}}p), %edx # 4-byte Reload
++; O0-NEXT:    movq 16(%rcx), %rsi
++; O0-NEXT:    movl %edx, %eax
++; O0-NEXT:    addq %rsi, %rax
++; O0-NEXT:    addl $16, %edx
++; O0-NEXT:    movl %edx, (%rcx)
++; O0-NEXT:    movq %rax, {{[-0-9]+}}(%r{{[sb]}}p) # 8-byte Spill
++; O0-NEXT:    jmp .LBB1_3
++; O0-NEXT:  .LBB1_2:
++; O0-NEXT:    movq {{[-0-9]+}}(%r{{[sb]}}p), %rcx # 8-byte Reload
++; O0-NEXT:    movq 8(%rcx), %rax
++; O0-NEXT:    addq $15, %rax
++; O0-NEXT:    andq $-16, %rax
++; O0-NEXT:    movq %rax, %rdx
++; O0-NEXT:    addq $16, %rdx
++; O0-NEXT:    movq %rdx, 8(%rcx)
++; O0-NEXT:    movq %rax, {{[-0-9]+}}(%r{{[sb]}}p) # 8-byte Spill
++; O0-NEXT:  .LBB1_3:
++; O0-NEXT:    movq {{[-0-9]+}}(%r{{[sb]}}p), %rax # 8-byte Reload
++; O0-NEXT:    vmovups (%rax), %xmm0
++; O0-NEXT:    vmovaps %xmm0, -{{[0-9]+}}(%rsp)
++; O0-NEXT:    movq -{{[0-9]+}}(%rsp), %rax
++; O0-NEXT:    movq -{{[0-9]+}}(%rsp), %rdx
++; O0-NEXT:    retq
++  %v = va_arg ptr %ap, fp128
++  ret fp128 %v
++}
++
++define <4 x float> @read_v4f32(ptr %ap) #0 {
++; CHECK-LABEL: read_v4f32:
++; CHECK:       # %bb.0:
++; CHECK-NEXT:    movq %rdi, %rax
++; CHECK-NEXT:    movl (%rsi), %edx
++; CHECK-NEXT:    cmpl $48, %edx
++; CHECK-NEXT:    jae .LBB2_2
++; CHECK-NEXT:  # %bb.1:
++; CHECK-NEXT:    movq 16(%rsi), %rcx
++; CHECK-NEXT:    addq %rdx, %rcx
++; CHECK-NEXT:    addl $8, %edx
++; CHECK-NEXT:    movl %edx, (%rsi)
++; CHECK-NEXT:    jmp .LBB2_3
++; CHECK-NEXT:  .LBB2_2:
++; CHECK-NEXT:    movq 8(%rsi), %rcx
++; CHECK-NEXT:    movq %rcx, %rdx
++; CHECK-NEXT:    addq $8, %rdx
++; CHECK-NEXT:    movq %rdx, 8(%rsi)
++; CHECK-NEXT:  .LBB2_3:
++; CHECK-NEXT:    vmovss {{.*#+}} xmm0 = mem[0],zero,zero,zero
++; CHECK-NEXT:    movl (%rsi), %edx
++; CHECK-NEXT:    cmpl $48, %edx
++; CHECK-NEXT:    jae .LBB2_5
++; CHECK-NEXT:  # %bb.4:
++; CHECK-NEXT:    movq 16(%rsi), %rcx
++; CHECK-NEXT:    addq %rdx, %rcx
++; CHECK-NEXT:    addl $8, %edx
++; CHECK-NEXT:    movl %edx, (%rsi)
++; CHECK-NEXT:    jmp .LBB2_6
++; CHECK-NEXT:  .LBB2_5:
++; CHECK-NEXT:    movq 8(%rsi), %rcx
++; CHECK-NEXT:    movq %rcx, %rdx
++; CHECK-NEXT:    addq $8, %rdx
++; CHECK-NEXT:    movq %rdx, 8(%rsi)
++; CHECK-NEXT:  .LBB2_6:
++; CHECK-NEXT:    vinsertps {{.*#+}} xmm0 = xmm0[0],mem[0],xmm0[2,3]
++; CHECK-NEXT:    movl (%rsi), %edx
++; CHECK-NEXT:    cmpl $48, %edx
++; CHECK-NEXT:    jae .LBB2_8
++; CHECK-NEXT:  # %bb.7:
++; CHECK-NEXT:    movq 16(%rsi), %rcx
++; CHECK-NEXT:    addq %rdx, %rcx
++; CHECK-NEXT:    addl $8, %edx
++; CHECK-NEXT:    movl %edx, (%rsi)
++; CHECK-NEXT:    jmp .LBB2_9
++; CHECK-NEXT:  .LBB2_8:
++; CHECK-NEXT:    movq 8(%rsi), %rcx
++; CHECK-NEXT:    movq %rcx, %rdx
++; CHECK-NEXT:    addq $8, %rdx
++; CHECK-NEXT:    movq %rdx, 8(%rsi)
++; CHECK-NEXT:  .LBB2_9:
++; CHECK-NEXT:    vinsertps {{.*#+}} xmm0 = xmm0[0,1],mem[0],xmm0[3]
++; CHECK-NEXT:    movl (%rsi), %edx
++; CHECK-NEXT:    cmpl $48, %edx
++; CHECK-NEXT:    jae .LBB2_11
++; CHECK-NEXT:  # %bb.10:
++; CHECK-NEXT:    movq 16(%rsi), %rcx
++; CHECK-NEXT:    addq %rdx, %rcx
++; CHECK-NEXT:    addl $8, %edx
++; CHECK-NEXT:    movl %edx, (%rsi)
++; CHECK-NEXT:    jmp .LBB2_12
++; CHECK-NEXT:  .LBB2_11:
++; CHECK-NEXT:    movq 8(%rsi), %rcx
++; CHECK-NEXT:    movq %rcx, %rdx
++; CHECK-NEXT:    addq $8, %rdx
++; CHECK-NEXT:    movq %rdx, 8(%rsi)
++; CHECK-NEXT:  .LBB2_12:
++; CHECK-NEXT:    vinsertps {{.*#+}} xmm0 = xmm0[0,1,2],mem[0]
++; CHECK-NEXT:    vmovaps %xmm0, (%rax)
++; CHECK-NEXT:    retq
++;
++; O0-LABEL: read_v4f32:
++; O0:       # %bb.0:
++; O0-NEXT:    subq $24, %rsp
++; O0-NEXT:    movq %rsi, {{[-0-9]+}}(%r{{[sb]}}p) # 8-byte Spill
++; O0-NEXT:    movq %rdi, %rax
++; O0-NEXT:    movq %rax, (%rsp) # 8-byte Spill
++; O0-NEXT:    movq %rdi, {{[-0-9]+}}(%r{{[sb]}}p) # 8-byte Spill
++; O0-NEXT:    movl (%rsi), %eax
++; O0-NEXT:    movl %eax, {{[-0-9]+}}(%r{{[sb]}}p) # 4-byte Spill
++; O0-NEXT:    cmpl $48, %eax
++; O0-NEXT:    jae .LBB2_2
++; O0-NEXT:  # %bb.1:
++; O0-NEXT:    movq {{[-0-9]+}}(%r{{[sb]}}p), %rcx # 8-byte Reload
++; O0-NEXT:    movl {{[-0-9]+}}(%r{{[sb]}}p), %edx # 4-byte Reload
++; O0-NEXT:    movq 16(%rcx), %rsi
++; O0-NEXT:    movl %edx, %eax
++; O0-NEXT:    addq %rsi, %rax
++; O0-NEXT:    addl $8, %edx
++; O0-NEXT:    movl %edx, (%rcx)
++; O0-NEXT:    movq %rax, {{[-0-9]+}}(%r{{[sb]}}p) # 8-byte Spill
++; O0-NEXT:    jmp .LBB2_3
++; O0-NEXT:  .LBB2_2:
++; O0-NEXT:    movq {{[-0-9]+}}(%r{{[sb]}}p), %rcx # 8-byte Reload
++; O0-NEXT:    movq 8(%rcx), %rax
++; O0-NEXT:    movq %rax, %rdx
++; O0-NEXT:    addq $8, %rdx
++; O0-NEXT:    movq %rdx, 8(%rcx)
++; O0-NEXT:    movq %rax, {{[-0-9]+}}(%r{{[sb]}}p) # 8-byte Spill
++; O0-NEXT:  .LBB2_3:
++; O0-NEXT:    movq {{[-0-9]+}}(%r{{[sb]}}p), %rax # 8-byte Reload
++; O0-NEXT:    movq {{[-0-9]+}}(%r{{[sb]}}p), %rcx # 8-byte Reload
++; O0-NEXT:    vmovss {{.*#+}} xmm0 = mem[0],zero,zero,zero
++; O0-NEXT:    vmovaps %xmm0, {{[-0-9]+}}(%r{{[sb]}}p) # 16-byte Spill
++; O0-NEXT:    movl (%rax), %eax
++; O0-NEXT:    movl %eax, {{[-0-9]+}}(%r{{[sb]}}p) # 4-byte Spill
++; O0-NEXT:    cmpl $48, %eax
++; O0-NEXT:    jae .LBB2_5
++; O0-NEXT:  # %bb.4:
++; O0-NEXT:    movq {{[-0-9]+}}(%r{{[sb]}}p), %rcx # 8-byte Reload
++; O0-NEXT:    movl {{[-0-9]+}}(%r{{[sb]}}p), %edx # 4-byte Reload
++; O0-NEXT:    movq 16(%rcx), %rsi
++; O0-NEXT:    movl %edx, %eax
++; O0-NEXT:    addq %rsi, %rax
++; O0-NEXT:    addl $8, %edx
++; O0-NEXT:    movl %edx, (%rcx)
++; O0-NEXT:    movq %rax, {{[-0-9]+}}(%r{{[sb]}}p) # 8-byte Spill
++; O0-NEXT:    jmp .LBB2_6
++; O0-NEXT:  .LBB2_5:
++; O0-NEXT:    movq {{[-0-9]+}}(%r{{[sb]}}p), %rcx # 8-byte Reload
++; O0-NEXT:    movq 8(%rcx), %rax
++; O0-NEXT:    movq %rax, %rdx
++; O0-NEXT:    addq $8, %rdx
++; O0-NEXT:    movq %rdx, 8(%rcx)
++; O0-NEXT:    movq %rax, {{[-0-9]+}}(%r{{[sb]}}p) # 8-byte Spill
++; O0-NEXT:  .LBB2_6:
++; O0-NEXT:    movq {{[-0-9]+}}(%r{{[sb]}}p), %rax # 8-byte Reload
++; O0-NEXT:    vmovaps {{[-0-9]+}}(%r{{[sb]}}p), %xmm0 # 16-byte Reload
++; O0-NEXT:    movq {{[-0-9]+}}(%r{{[sb]}}p), %rcx # 8-byte Reload
++; O0-NEXT:    vmovss {{.*#+}} xmm1 = mem[0],zero,zero,zero
++; O0-NEXT:    vinsertps {{.*#+}} xmm0 = xmm0[0],xmm1[0],xmm0[2,3]
++; O0-NEXT:    vmovaps %xmm0, {{[-0-9]+}}(%r{{[sb]}}p) # 16-byte Spill
++; O0-NEXT:    movl (%rax), %eax
++; O0-NEXT:    movl %eax, {{[-0-9]+}}(%r{{[sb]}}p) # 4-byte Spill
++; O0-NEXT:    cmpl $48, %eax
++; O0-NEXT:    jae .LBB2_8
++; O0-NEXT:  # %bb.7:
++; O0-NEXT:    movq {{[-0-9]+}}(%r{{[sb]}}p), %rcx # 8-byte Reload
++; O0-NEXT:    movl {{[-0-9]+}}(%r{{[sb]}}p), %edx # 4-byte Reload
++; O0-NEXT:    movq 16(%rcx), %rsi
++; O0-NEXT:    movl %edx, %eax
++; O0-NEXT:    addq %rsi, %rax
++; O0-NEXT:    addl $8, %edx
++; O0-NEXT:    movl %edx, (%rcx)
++; O0-NEXT:    movq %rax, {{[-0-9]+}}(%r{{[sb]}}p) # 8-byte Spill
++; O0-NEXT:    jmp .LBB2_9
++; O0-NEXT:  .LBB2_8:
++; O0-NEXT:    movq {{[-0-9]+}}(%r{{[sb]}}p), %rcx # 8-byte Reload
++; O0-NEXT:    movq 8(%rcx), %rax
++; O0-NEXT:    movq %rax, %rdx
++; O0-NEXT:    addq $8, %rdx
++; O0-NEXT:    movq %rdx, 8(%rcx)
++; O0-NEXT:    movq %rax, {{[-0-9]+}}(%r{{[sb]}}p) # 8-byte Spill
++; O0-NEXT:  .LBB2_9:
++; O0-NEXT:    movq {{[-0-9]+}}(%r{{[sb]}}p), %rax # 8-byte Reload
++; O0-NEXT:    vmovaps {{[-0-9]+}}(%r{{[sb]}}p), %xmm0 # 16-byte Reload
++; O0-NEXT:    movq {{[-0-9]+}}(%r{{[sb]}}p), %rcx # 8-byte Reload
++; O0-NEXT:    vmovss {{.*#+}} xmm1 = mem[0],zero,zero,zero
++; O0-NEXT:    vinsertps {{.*#+}} xmm0 = xmm0[0,1],xmm1[0],xmm0[3]
++; O0-NEXT:    vmovaps %xmm0, {{[-0-9]+}}(%r{{[sb]}}p) # 16-byte Spill
++; O0-NEXT:    movl (%rax), %eax
++; O0-NEXT:    movl %eax, {{[-0-9]+}}(%r{{[sb]}}p) # 4-byte Spill
++; O0-NEXT:    cmpl $48, %eax
++; O0-NEXT:    jae .LBB2_11
++; O0-NEXT:  # %bb.10:
++; O0-NEXT:    movq {{[-0-9]+}}(%r{{[sb]}}p), %rcx # 8-byte Reload
++; O0-NEXT:    movl {{[-0-9]+}}(%r{{[sb]}}p), %edx # 4-byte Reload
++; O0-NEXT:    movq 16(%rcx), %rsi
++; O0-NEXT:    movl %edx, %eax
++; O0-NEXT:    addq %rsi, %rax
++; O0-NEXT:    addl $8, %edx
++; O0-NEXT:    movl %edx, (%rcx)
++; O0-NEXT:    movq %rax, {{[-0-9]+}}(%r{{[sb]}}p) # 8-byte Spill
++; O0-NEXT:    jmp .LBB2_12
++; O0-NEXT:  .LBB2_11:
++; O0-NEXT:    movq {{[-0-9]+}}(%r{{[sb]}}p), %rcx # 8-byte Reload
++; O0-NEXT:    movq 8(%rcx), %rax
++; O0-NEXT:    movq %rax, %rdx
++; O0-NEXT:    addq $8, %rdx
++; O0-NEXT:    movq %rdx, 8(%rcx)
++; O0-NEXT:    movq %rax, {{[-0-9]+}}(%r{{[sb]}}p) # 8-byte Spill
++; O0-NEXT:  .LBB2_12:
++; O0-NEXT:    movq (%rsp), %rax # 8-byte Reload
++; O0-NEXT:    movq {{[-0-9]+}}(%r{{[sb]}}p), %rcx # 8-byte Reload
++; O0-NEXT:    vmovaps {{[-0-9]+}}(%r{{[sb]}}p), %xmm0 # 16-byte Reload
++; O0-NEXT:    movq {{[-0-9]+}}(%r{{[sb]}}p), %rdx # 8-byte Reload
++; O0-NEXT:    vmovss {{.*#+}} xmm1 = mem[0],zero,zero,zero
++; O0-NEXT:    vinsertps {{.*#+}} xmm0 = xmm0[0,1,2],xmm1[0]
++; O0-NEXT:    vmovaps %xmm0, (%rcx)
++; O0-NEXT:    addq $24, %rsp
++; O0-NEXT:    retq
++  %v = va_arg ptr %ap, <4 x float>
++  ret <4 x float> %v
++}
++
++declare void @next(ptr, ...)
++
++define void @forward(ptr %p, ...) #0 {
++; CHECK-LABEL: forward:
++; CHECK:       # %bb.0:
++; CHECK-NEXT:    jmp next@PLT # TAILCALL
++;
++; O0-LABEL: forward:
++; O0:       # %bb.0:
++; O0-NEXT:    jmp next@PLT # TAILCALL
++  musttail call void (ptr, ...) @next(ptr %p, ...)
++  ret void
++}
++
++; Libcalls made while lowering fp128 operations pass it in GPRs too.
++define i32 @fptosi_f128(fp128 %a) #0 {
++; CHECK-LABEL: fptosi_f128:
++; CHECK:       # %bb.0:
++; CHECK-NEXT:    subq $40, %rsp
++; CHECK-NEXT:    movq %rsi, {{[0-9]+}}(%rsp)
++; CHECK-NEXT:    movq %rdi, {{[0-9]+}}(%rsp)
++; CHECK-NEXT:    vmovaps {{[0-9]+}}(%rsp), %xmm0
++; CHECK-NEXT:    vmovaps %xmm0, (%rsp)
++; CHECK-NEXT:    movq (%rsp), %rdi
++; CHECK-NEXT:    movq {{[0-9]+}}(%rsp), %rsi
++; CHECK-NEXT:    callq __fixtfsi@PLT
++; CHECK-NEXT:    addq $40, %rsp
++; CHECK-NEXT:    retq
++;
++; O0-LABEL: fptosi_f128:
++; O0:       # %bb.0:
++; O0-NEXT:    subq $40, %rsp
++; O0-NEXT:    movq %rsi, {{[0-9]+}}(%rsp)
++; O0-NEXT:    movq %rdi, {{[0-9]+}}(%rsp)
++; O0-NEXT:    vmovaps {{[0-9]+}}(%rsp), %xmm0
++; O0-NEXT:    vmovaps %xmm0, (%rsp)
++; O0-NEXT:    movq (%rsp), %rdi
++; O0-NEXT:    movq {{[0-9]+}}(%rsp), %rsi
++; O0-NEXT:    callq __fixtfsi@PLT
++; O0-NEXT:    addq $40, %rsp
++; O0-NEXT:    retq
++  %r = fptosi fp128 %a to i32
++  ret i32 %r
++}
++
++define i1 @fcmp_f128(fp128 %a, fp128 %b) #0 {
++; CHECK-LABEL: fcmp_f128:
++; CHECK:       # %bb.0:
++; CHECK-NEXT:    subq $72, %rsp
++; CHECK-NEXT:    movq %rcx, {{[0-9]+}}(%rsp)
++; CHECK-NEXT:    movq %rdx, {{[0-9]+}}(%rsp)
++; CHECK-NEXT:    movq %rsi, {{[0-9]+}}(%rsp)
++; CHECK-NEXT:    movq %rdi, {{[0-9]+}}(%rsp)
++; CHECK-NEXT:    vmovaps {{[0-9]+}}(%rsp), %xmm0
++; CHECK-NEXT:    vmovaps {{[0-9]+}}(%rsp), %xmm1
++; CHECK-NEXT:    vmovaps %xmm1, {{[0-9]+}}(%rsp)
++; CHECK-NEXT:    vmovaps %xmm0, (%rsp)
++; CHECK-NEXT:    movq {{[0-9]+}}(%rsp), %rdi
++; CHECK-NEXT:    movq {{[0-9]+}}(%rsp), %rsi
++; CHECK-NEXT:    movq (%rsp), %rdx
++; CHECK-NEXT:    movq {{[0-9]+}}(%rsp), %rcx
++; CHECK-NEXT:    callq __lttf2@PLT
++; CHECK-NEXT:    testl %eax, %eax
++; CHECK-NEXT:    sets %al
++; CHECK-NEXT:    addq $72, %rsp
++; CHECK-NEXT:    retq
++;
++; O0-LABEL: fcmp_f128:
++; O0:       # %bb.0:
++; O0-NEXT:    subq $72, %rsp
++; O0-NEXT:    movq %rcx, {{[0-9]+}}(%rsp)
++; O0-NEXT:    movq %rdx, {{[0-9]+}}(%rsp)
++; O0-NEXT:    movq %rsi, {{[0-9]+}}(%rsp)
++; O0-NEXT:    movq %rdi, {{[0-9]+}}(%rsp)
++; O0-NEXT:    vmovaps {{[0-9]+}}(%rsp), %xmm0
++; O0-NEXT:    vmovaps {{[0-9]+}}(%rsp), %xmm1
++; O0-NEXT:    vmovaps %xmm1, {{[0-9]+}}(%rsp)
++; O0-NEXT:    vmovaps %xmm0, (%rsp)
++; O0-NEXT:    movq {{[0-9]+}}(%rsp), %rdi
++; O0-NEXT:    movq {{[0-9]+}}(%rsp), %rsi
++; O0-NEXT:    movq (%rsp), %rdx
++; O0-NEXT:    movq {{[0-9]+}}(%rsp), %rcx
++; O0-NEXT:    callq __lttf2@PLT
++; O0-NEXT:    testl %eax, %eax
++; O0-NEXT:    sets %al
++; O0-NEXT:    addq $72, %rsp
++; O0-NEXT:    retq
++  %r = fcmp olt fp128 %a, %b
++  ret i1 %r
++}
++
++; A function without FP registers and one with AVX2 agree on the convention.
++define <4 x half> @pass_soft(<4 x half> %x) #1 {
++; CHECK-LABEL: pass_soft:
++; CHECK:       # %bb.0:
++; CHECK-NEXT:    movq %rdi, %rax
++; CHECK-NEXT:    movw %r8w, 6(%rdi)
++; CHECK-NEXT:    movw %cx, 4(%rdi)
++; CHECK-NEXT:    movw %dx, 2(%rdi)
++; CHECK-NEXT:    movw %si, (%rdi)
++; CHECK-NEXT:    retq
++;
++; O0-LABEL: pass_soft:
++; O0:       # %bb.0:
++; O0-NEXT:    movl %ecx, {{[-0-9]+}}(%r{{[sb]}}p) # 4-byte Spill
++; O0-NEXT:    movl %edx, %eax
++; O0-NEXT:    movl {{[-0-9]+}}(%r{{[sb]}}p), %edx # 4-byte Reload
++; O0-NEXT:    movl %eax, {{[-0-9]+}}(%r{{[sb]}}p) # 4-byte Spill
++; O0-NEXT:    movl %esi, %eax
++; O0-NEXT:    movl {{[-0-9]+}}(%r{{[sb]}}p), %esi # 4-byte Reload
++; O0-NEXT:    movw %r8w, %cx
++; O0-NEXT:    # kill: def $dx killed $dx killed $edx
++; O0-NEXT:    # kill: def $si killed $si killed $esi
++; O0-NEXT:    movw %ax, %r8w
++; O0-NEXT:    movq %rdi, %rax
++; O0-NEXT:    movw %r8w, (%rdi)
++; O0-NEXT:    movw %si, 2(%rdi)
++; O0-NEXT:    movw %dx, 4(%rdi)
++; O0-NEXT:    movw %cx, 6(%rdi)
++; O0-NEXT:    retq
++  ret <4 x half> %x
++}
++
++define <4 x half> @pass_avx2(<4 x half> %x) #0 {
++; CHECK-LABEL: pass_avx2:
++; CHECK:       # %bb.0:
++; CHECK-NEXT:    movq %rdi, %rax
++; CHECK-NEXT:    movw %r8w, 6(%rdi)
++; CHECK-NEXT:    movw %cx, 4(%rdi)
++; CHECK-NEXT:    movw %dx, 2(%rdi)
++; CHECK-NEXT:    movw %si, (%rdi)
++; CHECK-NEXT:    retq
++;
++; O0-LABEL: pass_avx2:
++; O0:       # %bb.0:
++; O0-NEXT:    movl %esi, %eax
++; O0-NEXT:    # kill: def $r8w killed $r8w killed $r8d
++; O0-NEXT:    # implicit-def: $esi
++; O0-NEXT:    movw %r8w, %si
++; O0-NEXT:    # implicit-def: $xmm0
++; O0-NEXT:    vpinsrw $0, %esi, %xmm0, %xmm3
++; O0-NEXT:    movw %cx, %si
++; O0-NEXT:    # implicit-def: $ecx
++; O0-NEXT:    movw %si, %cx
++; O0-NEXT:    # implicit-def: $xmm0
++; O0-NEXT:    vpinsrw $0, %ecx, %xmm0, %xmm2
++; O0-NEXT:    # kill: def $dx killed $dx killed $edx
++; O0-NEXT:    # implicit-def: $ecx
++; O0-NEXT:    movw %dx, %cx
++; O0-NEXT:    # implicit-def: $xmm0
++; O0-NEXT:    vpinsrw $0, %ecx, %xmm0, %xmm1
++; O0-NEXT:    movw %ax, %cx
++; O0-NEXT:    # implicit-def: $eax
++; O0-NEXT:    movw %cx, %ax
++; O0-NEXT:    # implicit-def: $xmm0
++; O0-NEXT:    vpinsrw $0, %eax, %xmm0, %xmm0
++; O0-NEXT:    movq %rdi, %rax
++; O0-NEXT:    movw %r8w, 6(%rdi)
++; O0-NEXT:    movw %si, 4(%rdi)
++; O0-NEXT:    movw %dx, 2(%rdi)
++; O0-NEXT:    movw %cx, (%rdi)
++; O0-NEXT:    retq
++  ret <4 x half> %x
++}
++
++attributes #0 = { nounwind "target-features"="+avx2" }
++attributes #1 = { nounwind "use-soft-float"="true" "target-features"="-sse,-x87,-mmx" }
++
++!llvm.module.flags = !{!0}
++!0 = !{i32 1, !"float-abi", !"soft"}
+diff --git a/llvm/test/CodeGen/X86/soft-float-abi-x86-32.ll b/llvm/test/CodeGen/X86/soft-float-abi-x86-32.ll
+new file mode 100644
+index 000000000..f6dccaea4
+--- /dev/null
++++ b/llvm/test/CodeGen/X86/soft-float-abi-x86-32.ll
+@@ -0,0 +1,64 @@
++; NOTE: Assertions have been autogenerated by utils/update_llc_test_checks.py
++; RUN: llc -mtriple=i686-unknown-linux-gnu -mattr=+sse2 < %s | FileCheck %s --check-prefix=I686
++; RUN: llc -mtriple=i686-unknown-linux-gnu -mattr=+sse2 -float-abi=soft < %s | FileCheck %s --check-prefix=I686
++; RUN: llc -mtriple=i686-unknown-elfiamcu < %s | FileCheck %s --check-prefix=IAMCU
++; RUN: llc -mtriple=i686-unknown-elfiamcu -float-abi=soft < %s | FileCheck %s --check-prefix=IAMCU
++
++; The soft float ABI applies to 64-bit x86 only. IAMCU already asks for it and
++; has a convention of its own, so 32-bit code is unchanged.
++
++define float @add_f32(float %a, float %b) nounwind {
++; I686-LABEL: add_f32:
++; I686:       # %bb.0:
++; I686-NEXT:    pushl %eax
++; I686-NEXT:    movss {{.*#+}} xmm0 = mem[0],zero,zero,zero
++; I686-NEXT:    addss {{[0-9]+}}(%esp), %xmm0
++; I686-NEXT:    movss %xmm0, (%esp)
++; I686-NEXT:    flds (%esp)
++; I686-NEXT:    popl %eax
++; I686-NEXT:    retl
++;
++; IAMCU-LABEL: add_f32:
++; IAMCU:       # %bb.0:
++; IAMCU-NEXT:    flds {{[0-9]+}}(%esp)
++; IAMCU-NEXT:    fadds {{[0-9]+}}(%esp)
++; IAMCU-NEXT:    retl
++  %r = fadd float %a, %b
++  ret float %r
++}
++
++define double @ret_f64(double %a) nounwind {
++; I686-LABEL: ret_f64:
++; I686:       # %bb.0:
++; I686-NEXT:    fldl {{[0-9]+}}(%esp)
++; I686-NEXT:    retl
++;
++; IAMCU-LABEL: ret_f64:
++; IAMCU:       # %bb.0:
++; IAMCU-NEXT:    fldl {{[0-9]+}}(%esp)
++; IAMCU-NEXT:    retl
++  ret double %a
++}
++
++define <4 x i32> @ret_v4i32(<4 x i32> %a) nounwind {
++; I686-LABEL: ret_v4i32:
++; I686:       # %bb.0:
++; I686-NEXT:    retl
++;
++; IAMCU-LABEL: ret_v4i32:
++; IAMCU:       # %bb.0:
++; IAMCU-NEXT:    pushl %edi
++; IAMCU-NEXT:    pushl %esi
++; IAMCU-NEXT:    movl {{[0-9]+}}(%esp), %ecx
++; IAMCU-NEXT:    movl {{[0-9]+}}(%esp), %edx
++; IAMCU-NEXT:    movl {{[0-9]+}}(%esp), %esi
++; IAMCU-NEXT:    movl {{[0-9]+}}(%esp), %edi
++; IAMCU-NEXT:    movl %edi, 12(%eax)
++; IAMCU-NEXT:    movl %esi, 8(%eax)
++; IAMCU-NEXT:    movl %edx, 4(%eax)
++; IAMCU-NEXT:    movl %ecx, (%eax)
++; IAMCU-NEXT:    popl %esi
++; IAMCU-NEXT:    popl %edi
++; IAMCU-NEXT:    retl
++  ret <4 x i32> %a
++}
+diff --git a/llvm/test/CodeGen/X86/soft-float-abi.ll b/llvm/test/CodeGen/X86/soft-float-abi.ll
+new file mode 100644
+index 000000000..723437849
+--- /dev/null
++++ b/llvm/test/CodeGen/X86/soft-float-abi.ll
+@@ -0,0 +1,617 @@
++; NOTE: Assertions have been autogenerated by utils/update_llc_test_checks.py
++; RUN: llc -mtriple=x86_64-unknown-none < %s | FileCheck %s
++; RUN: llc -mtriple=x86_64-unknown-none -O0 < %s | FileCheck %s --check-prefix=O0
++
++; With the "float-abi" module flag set to "soft", floating-point and vector
++; values cross calls in general-purpose registers. A function may still enable
++; SSE or AVX for its own use: that changes how it computes, not how it is
++; called. #0 has no FP registers at all, as a kernel is built; #1 uses AVX2.
++
++define float @add_f32(float %a, float %b) #1 {
++; CHECK-LABEL: add_f32:
++; CHECK:       # %bb.0:
++; CHECK-NEXT:    vmovd %esi, %xmm0
++; CHECK-NEXT:    vmovd %edi, %xmm1
++; CHECK-NEXT:    vaddss %xmm0, %xmm1, %xmm0
++; CHECK-NEXT:    vmovd %xmm0, %eax
++; CHECK-NEXT:    retq
++;
++; O0-LABEL: add_f32:
++; O0:       # %bb.0:
++; O0-NEXT:    vmovd %esi, %xmm1
++; O0-NEXT:    vmovd %edi, %xmm0
++; O0-NEXT:    vaddss %xmm1, %xmm0, %xmm0
++; O0-NEXT:    vmovd %xmm0, %eax
++; O0-NEXT:    retq
++  %r = fadd float %a, %b
++  ret float %r
++}
++
++define double @add_f64(double %a, double %b) #1 {
++; CHECK-LABEL: add_f64:
++; CHECK:       # %bb.0:
++; CHECK-NEXT:    vmovq %rsi, %xmm0
++; CHECK-NEXT:    vmovq %rdi, %xmm1
++; CHECK-NEXT:    vaddsd %xmm0, %xmm1, %xmm0
++; CHECK-NEXT:    vmovq %xmm0, %rax
++; CHECK-NEXT:    retq
++;
++; O0-LABEL: add_f64:
++; O0:       # %bb.0:
++; O0-NEXT:    vmovq %rsi, %xmm1
++; O0-NEXT:    vmovq %rdi, %xmm0
++; O0-NEXT:    vaddsd %xmm1, %xmm0, %xmm0
++; O0-NEXT:    vmovq %xmm0, %rax
++; O0-NEXT:    retq
++  %r = fadd double %a, %b
++  ret double %r
++}
++
++; Calls from code without FP registers reach it the same way.
++define float @call_add_f32(float %a) #0 {
++; CHECK-LABEL: call_add_f32:
++; CHECK:       # %bb.0:
++; CHECK-NEXT:    pushq %rax
++; CHECK-NEXT:    movl %edi, %esi
++; CHECK-NEXT:    callq add_f32@PLT
++; CHECK-NEXT:    popq %rcx
++; CHECK-NEXT:    retq
++;
++; O0-LABEL: call_add_f32:
++; O0:       # %bb.0:
++; O0-NEXT:    pushq %rax
++; O0-NEXT:    movl %edi, %esi
++; O0-NEXT:    movl %esi, %edi
++; O0-NEXT:    callq add_f32@PLT
++; O0-NEXT:    popq %rcx
++; O0-NEXT:    retq
++  %r = call float @add_f32(float %a, float %a)
++  ret float %r
++}
++
++define half @ret_half(half %a, half %b) #1 {
++; CHECK-LABEL: ret_half:
++; CHECK:       # %bb.0:
++; CHECK-NEXT:    movl %esi, %eax
++; CHECK-NEXT:    # kill: def $ax killed $ax killed $eax
++; CHECK-NEXT:    retq
++;
++; O0-LABEL: ret_half:
++; O0:       # %bb.0:
++; O0-NEXT:    movw %si, %ax
++; O0-NEXT:    # implicit-def: $ecx
++; O0-NEXT:    movw %ax, %cx
++; O0-NEXT:    # implicit-def: $xmm0
++; O0-NEXT:    vpinsrw $0, %ecx, %xmm0, %xmm0
++; O0-NEXT:    retq
++  ret half %b
++}
++
++define bfloat @ret_bfloat(bfloat %a, bfloat %b) #1 {
++; CHECK-LABEL: ret_bfloat:
++; CHECK:       # %bb.0:
++; CHECK-NEXT:    movl %esi, %eax
++; CHECK-NEXT:    # kill: def $ax killed $ax killed $eax
++; CHECK-NEXT:    retq
++;
++; O0-LABEL: ret_bfloat:
++; O0:       # %bb.0:
++; O0-NEXT:    movw %si, %ax
++; O0-NEXT:    shll $16, %esi
++; O0-NEXT:    vmovd %esi, %xmm0
++; O0-NEXT:    retq
++  ret bfloat %b
++}
++
++define fp128 @ret_fp128(i64 %a, fp128 %b) #1 {
++; CHECK-LABEL: ret_fp128:
++; CHECK:       # %bb.0:
++; CHECK-NEXT:    movq %rsi, %rax
++; CHECK-NEXT:    retq
++;
++; O0-LABEL: ret_fp128:
++; O0:       # %bb.0:
++; O0-NEXT:    movq %rsi, %rax
++; O0-NEXT:    movq %rdx, -{{[0-9]+}}(%rsp)
++; O0-NEXT:    movq %rax, -{{[0-9]+}}(%rsp)
++; O0-NEXT:    vmovaps -{{[0-9]+}}(%rsp), %xmm0
++; O0-NEXT:    retq
++  ret fp128 %b
++}
++
++; A libcall made after type legalization follows the same convention: fp128
++; travels in two GPRs although i128 is not a legal type.
++define fp128 @libcall_fp128(fp128 %a, fp128 %b) #1 {
++; CHECK-LABEL: libcall_fp128:
++; CHECK:       # %bb.0:
++; CHECK-NEXT:    subq $104, %rsp
++; CHECK-NEXT:    movq %rcx, {{[0-9]+}}(%rsp)
++; CHECK-NEXT:    movq %rdx, {{[0-9]+}}(%rsp)
++; CHECK-NEXT:    movq %rsi, {{[0-9]+}}(%rsp)
++; CHECK-NEXT:    movq %rdi, {{[0-9]+}}(%rsp)
++; CHECK-NEXT:    vmovaps {{[0-9]+}}(%rsp), %xmm0
++; CHECK-NEXT:    vmovaps {{[0-9]+}}(%rsp), %xmm1
++; CHECK-NEXT:    vmovaps %xmm1, {{[0-9]+}}(%rsp)
++; CHECK-NEXT:    vmovaps %xmm0, {{[0-9]+}}(%rsp)
++; CHECK-NEXT:    movq {{[0-9]+}}(%rsp), %rdi
++; CHECK-NEXT:    movq {{[0-9]+}}(%rsp), %rsi
++; CHECK-NEXT:    movq {{[0-9]+}}(%rsp), %rdx
++; CHECK-NEXT:    movq {{[0-9]+}}(%rsp), %rcx
++; CHECK-NEXT:    callq __addtf3@PLT
++; CHECK-NEXT:    movq %rdx, {{[0-9]+}}(%rsp)
++; CHECK-NEXT:    movq %rax, (%rsp)
++; CHECK-NEXT:    vmovaps (%rsp), %xmm0
++; CHECK-NEXT:    vmovaps %xmm0, {{[0-9]+}}(%rsp)
++; CHECK-NEXT:    movq {{[0-9]+}}(%rsp), %rax
++; CHECK-NEXT:    movq {{[0-9]+}}(%rsp), %rdx
++; CHECK-NEXT:    addq $104, %rsp
++; CHECK-NEXT:    retq
++;
++; O0-LABEL: libcall_fp128:
++; O0:       # %bb.0:
++; O0-NEXT:    subq $104, %rsp
++; O0-NEXT:    movq %rcx, {{[0-9]+}}(%rsp)
++; O0-NEXT:    movq %rdx, {{[0-9]+}}(%rsp)
++; O0-NEXT:    movq %rsi, {{[0-9]+}}(%rsp)
++; O0-NEXT:    movq %rdi, {{[0-9]+}}(%rsp)
++; O0-NEXT:    vmovaps {{[0-9]+}}(%rsp), %xmm0
++; O0-NEXT:    vmovaps {{[0-9]+}}(%rsp), %xmm1
++; O0-NEXT:    vmovaps %xmm1, {{[0-9]+}}(%rsp)
++; O0-NEXT:    vmovaps %xmm0, {{[0-9]+}}(%rsp)
++; O0-NEXT:    movq {{[0-9]+}}(%rsp), %rdi
++; O0-NEXT:    movq {{[0-9]+}}(%rsp), %rsi
++; O0-NEXT:    movq {{[0-9]+}}(%rsp), %rdx
++; O0-NEXT:    movq {{[0-9]+}}(%rsp), %rcx
++; O0-NEXT:    callq __addtf3@PLT
++; O0-NEXT:    movq %rdx, {{[0-9]+}}(%rsp)
++; O0-NEXT:    movq %rax, (%rsp)
++; O0-NEXT:    vmovaps (%rsp), %xmm0
++; O0-NEXT:    vmovaps %xmm0, {{[0-9]+}}(%rsp)
++; O0-NEXT:    movq {{[0-9]+}}(%rsp), %rax
++; O0-NEXT:    movq {{[0-9]+}}(%rsp), %rdx
++; O0-NEXT:    addq $104, %rsp
++; O0-NEXT:    retq
++  %r = fadd fp128 %a, %b
++  ret fp128 %r
++}
++
++; Vectors cross element by element.
++define <8 x i32> @add_v8i32(<8 x i32> %a, <8 x i32> %b) #1 {
++; CHECK-LABEL: add_v8i32:
++; CHECK:       # %bb.0:
++; CHECK-NEXT:    movq %rdi, %rax
++; CHECK-NEXT:    vmovd {{.*#+}} xmm0 = mem[0],zero,zero,zero
++; CHECK-NEXT:    vpinsrd $1, {{[0-9]+}}(%rsp), %xmm0, %xmm0
++; CHECK-NEXT:    vpinsrd $2, {{[0-9]+}}(%rsp), %xmm0, %xmm0
++; CHECK-NEXT:    vpinsrd $3, {{[0-9]+}}(%rsp), %xmm0, %xmm0
++; CHECK-NEXT:    vmovd {{.*#+}} xmm1 = mem[0],zero,zero,zero
++; CHECK-NEXT:    vpinsrd $1, {{[0-9]+}}(%rsp), %xmm1, %xmm1
++; CHECK-NEXT:    vpinsrd $2, {{[0-9]+}}(%rsp), %xmm1, %xmm1
++; CHECK-NEXT:    vpinsrd $3, {{[0-9]+}}(%rsp), %xmm1, %xmm1
++; CHECK-NEXT:    vinserti128 $1, %xmm1, %ymm0, %ymm0
++; CHECK-NEXT:    vmovd %esi, %xmm1
++; CHECK-NEXT:    vpinsrd $1, %edx, %xmm1, %xmm1
++; CHECK-NEXT:    vpinsrd $2, %ecx, %xmm1, %xmm1
++; CHECK-NEXT:    vpinsrd $3, %r8d, %xmm1, %xmm1
++; CHECK-NEXT:    vmovd %r9d, %xmm2
++; CHECK-NEXT:    vpinsrd $1, {{[0-9]+}}(%rsp), %xmm2, %xmm2
++; CHECK-NEXT:    vpinsrd $2, {{[0-9]+}}(%rsp), %xmm2, %xmm2
++; CHECK-NEXT:    vpinsrd $3, {{[0-9]+}}(%rsp), %xmm2, %xmm2
++; CHECK-NEXT:    vinserti128 $1, %xmm2, %ymm1, %ymm1
++; CHECK-NEXT:    vpaddd %ymm0, %ymm1, %ymm0
++; CHECK-NEXT:    vmovdqa %ymm0, (%rdi)
++; CHECK-NEXT:    vzeroupper
++; CHECK-NEXT:    retq
++;
++; O0-LABEL: add_v8i32:
++; O0:       # %bb.0:
++; O0-NEXT:    movl {{[0-9]+}}(%rsp), %eax
++; O0-NEXT:    vmovd {{.*#+}} xmm0 = mem[0],zero,zero,zero
++; O0-NEXT:    vpinsrd $1, %eax, %xmm0, %xmm0
++; O0-NEXT:    movl {{[0-9]+}}(%rsp), %eax
++; O0-NEXT:    vpinsrd $2, %eax, %xmm0, %xmm0
++; O0-NEXT:    movl {{[0-9]+}}(%rsp), %eax
++; O0-NEXT:    vpinsrd $3, %eax, %xmm0, %xmm1
++; O0-NEXT:    movl {{[0-9]+}}(%rsp), %eax
++; O0-NEXT:    vmovd {{.*#+}} xmm0 = mem[0],zero,zero,zero
++; O0-NEXT:    vpinsrd $1, %eax, %xmm0, %xmm0
++; O0-NEXT:    movl {{[0-9]+}}(%rsp), %eax
++; O0-NEXT:    vpinsrd $2, %eax, %xmm0, %xmm0
++; O0-NEXT:    movl {{[0-9]+}}(%rsp), %eax
++; O0-NEXT:    vpinsrd $3, %eax, %xmm0, %xmm2
++; O0-NEXT:    # implicit-def: $ymm0
++; O0-NEXT:    vmovaps %xmm2, %xmm0
++; O0-NEXT:    vinserti128 $1, %xmm1, %ymm0, %ymm1
++; O0-NEXT:    vmovd %r9d, %xmm0
++; O0-NEXT:    movl {{[0-9]+}}(%rsp), %eax
++; O0-NEXT:    vpinsrd $1, %eax, %xmm0, %xmm0
++; O0-NEXT:    movl {{[0-9]+}}(%rsp), %eax
++; O0-NEXT:    vpinsrd $2, %eax, %xmm0, %xmm0
++; O0-NEXT:    movl {{[0-9]+}}(%rsp), %eax
++; O0-NEXT:    vpinsrd $3, %eax, %xmm0, %xmm2
++; O0-NEXT:    vmovd %esi, %xmm0
++; O0-NEXT:    vpinsrd $1, %edx, %xmm0, %xmm0
++; O0-NEXT:    vpinsrd $2, %ecx, %xmm0, %xmm0
++; O0-NEXT:    vpinsrd $3, %r8d, %xmm0, %xmm3
++; O0-NEXT:    # implicit-def: $ymm0
++; O0-NEXT:    vmovaps %xmm3, %xmm0
++; O0-NEXT:    vinserti128 $1, %xmm2, %ymm0, %ymm0
++; O0-NEXT:    movq %rdi, %rax
++; O0-NEXT:    vpaddd %ymm1, %ymm0, %ymm0
++; O0-NEXT:    vmovaps %ymm0, (%rdi)
++; O0-NEXT:    vzeroupper
++; O0-NEXT:    retq
++  %r = add <8 x i32> %a, %b
++  ret <8 x i32> %r
++}
++
++define <4 x float> @add_v4f32(<4 x float> %a, <4 x float> %b) #1 {
++; CHECK-LABEL: add_v4f32:
++; CHECK:       # %bb.0:
++; CHECK-NEXT:    movq %rdi, %rax
++; CHECK-NEXT:    vmovd %edx, %xmm0
++; CHECK-NEXT:    vmovd %esi, %xmm1
++; CHECK-NEXT:    vinsertps {{.*#+}} xmm0 = xmm1[0],xmm0[0],xmm1[2,3]
++; CHECK-NEXT:    vmovd %ecx, %xmm1
++; CHECK-NEXT:    vinsertps {{.*#+}} xmm0 = xmm0[0,1],xmm1[0],xmm0[3]
++; CHECK-NEXT:    vmovd %r8d, %xmm1
++; CHECK-NEXT:    vinsertps {{.*#+}} xmm0 = xmm0[0,1,2],xmm1[0]
++; CHECK-NEXT:    vmovd %r9d, %xmm1
++; CHECK-NEXT:    vinsertps {{.*#+}} xmm1 = xmm1[0],mem[0],xmm1[2,3]
++; CHECK-NEXT:    vinsertps {{.*#+}} xmm1 = xmm1[0,1],mem[0],xmm1[3]
++; CHECK-NEXT:    vinsertps {{.*#+}} xmm1 = xmm1[0,1,2],mem[0]
++; CHECK-NEXT:    vaddps %xmm1, %xmm0, %xmm0
++; CHECK-NEXT:    vmovaps %xmm0, (%rdi)
++; CHECK-NEXT:    retq
++;
++; O0-LABEL: add_v4f32:
++; O0:       # %bb.0:
++; O0-NEXT:    vmovd %r9d, %xmm0
++; O0-NEXT:    vmovss {{.*#+}} xmm1 = mem[0],zero,zero,zero
++; O0-NEXT:    vinsertps {{.*#+}} xmm0 = xmm0[0],xmm1[0],xmm0[2,3]
++; O0-NEXT:    vmovss {{.*#+}} xmm1 = mem[0],zero,zero,zero
++; O0-NEXT:    vinsertps {{.*#+}} xmm0 = xmm0[0,1],xmm1[0],xmm0[3]
++; O0-NEXT:    vmovss {{.*#+}} xmm1 = mem[0],zero,zero,zero
++; O0-NEXT:    vinsertps {{.*#+}} xmm1 = xmm0[0,1,2],xmm1[0]
++; O0-NEXT:    vmovd %edx, %xmm2
++; O0-NEXT:    vmovd %esi, %xmm0
++; O0-NEXT:    vinsertps {{.*#+}} xmm0 = xmm0[0],xmm2[0],xmm0[2,3]
++; O0-NEXT:    vmovd %ecx, %xmm2
++; O0-NEXT:    vinsertps {{.*#+}} xmm0 = xmm0[0,1],xmm2[0],xmm0[3]
++; O0-NEXT:    vmovd %r8d, %xmm2
++; O0-NEXT:    vinsertps {{.*#+}} xmm0 = xmm0[0,1,2],xmm2[0]
++; O0-NEXT:    movq %rdi, %rax
++; O0-NEXT:    vaddps %xmm1, %xmm0, %xmm0
++; O0-NEXT:    vmovaps %xmm0, (%rdi)
++; O0-NEXT:    retq
++  %r = fadd <4 x float> %a, %b
++  ret <4 x float> %r
++}
++
++define <2 x double> @ret_v2f64(<2 x double> %a) #1 {
++; CHECK-LABEL: ret_v2f64:
++; CHECK:       # %bb.0:
++; CHECK-NEXT:    movq %rsi, %rdx
++; CHECK-NEXT:    movq %rdi, %rax
++; CHECK-NEXT:    retq
++;
++; O0-LABEL: ret_v2f64:
++; O0:       # %bb.0:
++; O0-NEXT:    movq %rsi, %rdx
++; O0-NEXT:    movq %rdi, %rax
++; O0-NEXT:    vmovq %rdx, %xmm1
++; O0-NEXT:    vmovq %rax, %xmm0
++; O0-NEXT:    vunpcklpd {{.*#+}} xmm0 = xmm0[0],xmm1[0]
++; O0-NEXT:    retq
++  ret <2 x double> %a
++}
++
++define <3 x float> @ret_v3f32(<3 x float> %a) #1 {
++; CHECK-LABEL: ret_v3f32:
++; CHECK:       # %bb.0:
++; CHECK-NEXT:    movl %edx, %ecx
++; CHECK-NEXT:    movl %esi, %edx
++; CHECK-NEXT:    movl %edi, %eax
++; CHECK-NEXT:    retq
++;
++; O0-LABEL: ret_v3f32:
++; O0:       # %bb.0:
++; O0-NEXT:    movl %edx, %ecx
++; O0-NEXT:    movl %esi, %edx
++; O0-NEXT:    movl %edi, %eax
++; O0-NEXT:    vmovd %edx, %xmm1
++; O0-NEXT:    vmovd %eax, %xmm0
++; O0-NEXT:    vinsertps {{.*#+}} xmm0 = xmm0[0],xmm1[0],xmm0[2,3]
++; O0-NEXT:    vmovd %ecx, %xmm1
++; O0-NEXT:    vinsertps {{.*#+}} xmm0 = xmm0[0,1],xmm1[0],xmm0[3]
++; O0-NEXT:    retq
++  ret <3 x float> %a
++}
++
++define <1 x double> @ret_v1f64(<1 x double> %a) #1 {
++; CHECK-LABEL: ret_v1f64:
++; CHECK:       # %bb.0:
++; CHECK-NEXT:    movq %rdi, %rax
++; CHECK-NEXT:    retq
++;
++; O0-LABEL: ret_v1f64:
++; O0:       # %bb.0:
++; O0-NEXT:    movq %rdi, %rax
++; O0-NEXT:    vmovq %rax, %xmm0
++; O0-NEXT:    retq
++  ret <1 x double> %a
++}
++
++define <2 x i129> @ret_v2i129(<2 x i129> %a) #1 {
++; CHECK-LABEL: ret_v2i129:
++; CHECK:       # %bb.0:
++; CHECK-NEXT:    movq %rdi, %rax
++; CHECK-NEXT:    movl {{[0-9]+}}(%rsp), %edi
++; CHECK-NEXT:    movq %r9, %r10
++; CHECK-NEXT:    shldq $1, %r8, %r10
++; CHECK-NEXT:    movq %r10, 24(%rax)
++; CHECK-NEXT:    movq %rdx, 8(%rax)
++; CHECK-NEXT:    movq %rsi, (%rax)
++; CHECK-NEXT:    andl $1, %ecx
++; CHECK-NEXT:    leaq (%rcx,%r8,2), %rcx
++; CHECK-NEXT:    movq %rcx, 16(%rax)
++; CHECK-NEXT:    shrq $63, %r9
++; CHECK-NEXT:    leal (%r9,%rdi,2), %ecx
++; CHECK-NEXT:    andl $3, %ecx
++; CHECK-NEXT:    movb %cl, 32(%rax)
++; CHECK-NEXT:    retq
++;
++; O0-LABEL: ret_v2i129:
++; O0:       # %bb.0:
++; O0-NEXT:    movq %rcx, {{[-0-9]+}}(%r{{[sb]}}p) # 8-byte Spill
++; O0-NEXT:    movq %rdx, %r10
++; O0-NEXT:    movq {{[-0-9]+}}(%r{{[sb]}}p), %rdx # 8-byte Reload
++; O0-NEXT:    movq %rdi, %rax
++; O0-NEXT:    # implicit-def: $rcx
++; O0-NEXT:    movq {{[0-9]+}}(%rsp), %rcx
++; O0-NEXT:    # implicit-def: $r11
++; O0-NEXT:    movq %r10, 8(%rdi)
++; O0-NEXT:    movq %rsi, (%rdi)
++; O0-NEXT:    movq %r9, %rsi
++; O0-NEXT:    shldq $1, %r8, %rsi
++; O0-NEXT:    movq %rsi, 24(%rdi)
++; O0-NEXT:    # kill: def $edx killed $edx killed $rdx
++; O0-NEXT:    andl $1, %edx
++; O0-NEXT:    # kill: def $rdx killed $edx
++; O0-NEXT:    leaq (%rdx,%r8,2), %rdx
++; O0-NEXT:    movq %rdx, 16(%rdi)
++; O0-NEXT:    # kill: def $ecx killed $ecx killed $rcx
++; O0-NEXT:    # implicit-def: $rdx
++; O0-NEXT:    movl %ecx, %edx
++; O0-NEXT:    shrq $63, %r9
++; O0-NEXT:    movl %r9d, %esi
++; O0-NEXT:    # implicit-def: $rcx
++; O0-NEXT:    movl %esi, %ecx
++; O0-NEXT:    leal (%rcx,%rdx,2), %ecx
++; O0-NEXT:    andl $3, %ecx
++; O0-NEXT:    # kill: def $cl killed $cl killed $ecx
++; O0-NEXT:    movb %cl, 32(%rdi)
++; O0-NEXT:    retq
++  ret <2 x i129> %a
++}
++
++define <8 x i1> @ret_v8i1(<8 x i1> %a, <8 x i1> %b) #2 {
++; CHECK-LABEL: ret_v8i1:
++; CHECK:       # %bb.0:
++; CHECK-NEXT:    movq %rdi, %rax
++; CHECK-NEXT:    vmovd {{.*#+}} xmm0 = mem[0],zero,zero,zero
++; CHECK-NEXT:    vpinsrb $1, {{[0-9]+}}(%rsp), %xmm0, %xmm0
++; CHECK-NEXT:    vpinsrb $2, {{[0-9]+}}(%rsp), %xmm0, %xmm0
++; CHECK-NEXT:    vpinsrb $3, {{[0-9]+}}(%rsp), %xmm0, %xmm0
++; CHECK-NEXT:    vpinsrb $4, {{[0-9]+}}(%rsp), %xmm0, %xmm0
++; CHECK-NEXT:    vpinsrb $5, {{[0-9]+}}(%rsp), %xmm0, %xmm0
++; CHECK-NEXT:    vpinsrb $6, {{[0-9]+}}(%rsp), %xmm0, %xmm0
++; CHECK-NEXT:    vpinsrb $7, {{[0-9]+}}(%rsp), %xmm0, %xmm0
++; CHECK-NEXT:    vpmovzxbq {{.*#+}} zmm0 = xmm0[0],zero,zero,zero,zero,zero,zero,zero,xmm0[1],zero,zero,zero,zero,zero,zero,zero,xmm0[2],zero,zero,zero,zero,zero,zero,zero,xmm0[3],zero,zero,zero,zero,zero,zero,zero,xmm0[4],zero,zero,zero,zero,zero,zero,zero,xmm0[5],zero,zero,zero,zero,zero,zero,zero,xmm0[6],zero,zero,zero,zero,zero,zero,zero,xmm0[7],zero,zero,zero,zero,zero,zero,zero
++; CHECK-NEXT:    vpbroadcastq {{.*#+}} zmm1 = [1,1,1,1,1,1,1,1]
++; CHECK-NEXT:    vptestmq %zmm1, %zmm0, %k1
++; CHECK-NEXT:    vmovd %esi, %xmm0
++; CHECK-NEXT:    vpinsrb $1, %edx, %xmm0, %xmm0
++; CHECK-NEXT:    vpinsrb $2, %ecx, %xmm0, %xmm0
++; CHECK-NEXT:    vpinsrb $3, %r8d, %xmm0, %xmm0
++; CHECK-NEXT:    vpinsrb $4, %r9d, %xmm0, %xmm0
++; CHECK-NEXT:    vpinsrb $5, {{[0-9]+}}(%rsp), %xmm0, %xmm0
++; CHECK-NEXT:    vpinsrb $6, {{[0-9]+}}(%rsp), %xmm0, %xmm0
++; CHECK-NEXT:    vpinsrb $7, {{[0-9]+}}(%rsp), %xmm0, %xmm0
++; CHECK-NEXT:    vpmovzxbq {{.*#+}} zmm0 = xmm0[0],zero,zero,zero,zero,zero,zero,zero,xmm0[1],zero,zero,zero,zero,zero,zero,zero,xmm0[2],zero,zero,zero,zero,zero,zero,zero,xmm0[3],zero,zero,zero,zero,zero,zero,zero,xmm0[4],zero,zero,zero,zero,zero,zero,zero,xmm0[5],zero,zero,zero,zero,zero,zero,zero,xmm0[6],zero,zero,zero,zero,zero,zero,zero,xmm0[7],zero,zero,zero,zero,zero,zero,zero
++; CHECK-NEXT:    vptestmq %zmm1, %zmm0, %k0 {%k1}
++; CHECK-NEXT:    kmovd %k0, %ecx
++; CHECK-NEXT:    movb %cl, (%rdi)
++; CHECK-NEXT:    vzeroupper
++; CHECK-NEXT:    retq
++;
++; O0-LABEL: ret_v8i1:
++; O0:       # %bb.0:
++; O0-NEXT:    vmovd %esi, %xmm0
++; O0-NEXT:    vpinsrb $1, %edx, %xmm0, %xmm0
++; O0-NEXT:    vpinsrb $2, %ecx, %xmm0, %xmm0
++; O0-NEXT:    vpinsrb $3, %r8d, %xmm0, %xmm0
++; O0-NEXT:    vpinsrb $4, %r9d, %xmm0, %xmm0
++; O0-NEXT:    movzbl {{[0-9]+}}(%rsp), %eax
++; O0-NEXT:    vpinsrb $5, %eax, %xmm0, %xmm0
++; O0-NEXT:    movzbl {{[0-9]+}}(%rsp), %eax
++; O0-NEXT:    vpinsrb $6, %eax, %xmm0, %xmm0
++; O0-NEXT:    movzbl {{[0-9]+}}(%rsp), %eax
++; O0-NEXT:    vpinsrb $7, %eax, %xmm0, %xmm0
++; O0-NEXT:    vpmovzxbq {{.*#+}} zmm0 = xmm0[0],zero,zero,zero,zero,zero,zero,zero,xmm0[1],zero,zero,zero,zero,zero,zero,zero,xmm0[2],zero,zero,zero,zero,zero,zero,zero,xmm0[3],zero,zero,zero,zero,zero,zero,zero,xmm0[4],zero,zero,zero,zero,zero,zero,zero,xmm0[5],zero,zero,zero,zero,zero,zero,zero,xmm0[6],zero,zero,zero,zero,zero,zero,zero,xmm0[7],zero,zero,zero,zero,zero,zero,zero
++; O0-NEXT:    vpbroadcastq {{.*#+}} zmm1 = [1,1,1,1,1,1,1,1]
++; O0-NEXT:    vptestmq %zmm1, %zmm0, %k0
++; O0-NEXT:    movzbl {{[0-9]+}}(%rsp), %eax
++; O0-NEXT:    vmovd %eax, %xmm0
++; O0-NEXT:    movzbl {{[0-9]+}}(%rsp), %eax
++; O0-NEXT:    vpinsrb $1, %eax, %xmm0, %xmm0
++; O0-NEXT:    movzbl {{[0-9]+}}(%rsp), %eax
++; O0-NEXT:    vpinsrb $2, %eax, %xmm0, %xmm0
++; O0-NEXT:    movzbl {{[0-9]+}}(%rsp), %eax
++; O0-NEXT:    vpinsrb $3, %eax, %xmm0, %xmm0
++; O0-NEXT:    movzbl {{[0-9]+}}(%rsp), %eax
++; O0-NEXT:    vpinsrb $4, %eax, %xmm0, %xmm0
++; O0-NEXT:    movzbl {{[0-9]+}}(%rsp), %eax
++; O0-NEXT:    vpinsrb $5, %eax, %xmm0, %xmm0
++; O0-NEXT:    movzbl {{[0-9]+}}(%rsp), %eax
++; O0-NEXT:    vpinsrb $6, %eax, %xmm0, %xmm0
++; O0-NEXT:    movzbl {{[0-9]+}}(%rsp), %eax
++; O0-NEXT:    vpinsrb $7, %eax, %xmm0, %xmm0
++; O0-NEXT:    vpmovzxbq {{.*#+}} zmm0 = xmm0[0],zero,zero,zero,zero,zero,zero,zero,xmm0[1],zero,zero,zero,zero,zero,zero,zero,xmm0[2],zero,zero,zero,zero,zero,zero,zero,xmm0[3],zero,zero,zero,zero,zero,zero,zero,xmm0[4],zero,zero,zero,zero,zero,zero,zero,xmm0[5],zero,zero,zero,zero,zero,zero,zero,xmm0[6],zero,zero,zero,zero,zero,zero,zero,xmm0[7],zero,zero,zero,zero,zero,zero,zero
++; O0-NEXT:    vptestmq %zmm1, %zmm0, %k1
++; O0-NEXT:    movq %rdi, %rax
++; O0-NEXT:    kandw %k1, %k0, %k0
++; O0-NEXT:    kmovd %k0, %ecx
++; O0-NEXT:    # kill: def $cl killed $cl killed $ecx
++; O0-NEXT:    movb %cl, (%rdi)
++; O0-NEXT:    vzeroupper
++; O0-NEXT:    retq
++  %r = and <8 x i1> %a, %b
++  ret <8 x i1> %r
++}
++
++define { float, float } @ret_pair(float %a, float %b) #1 {
++; CHECK-LABEL: ret_pair:
++; CHECK:       # %bb.0:
++; CHECK-NEXT:    movl %esi, %edx
++; CHECK-NEXT:    movl %edi, %eax
++; CHECK-NEXT:    retq
++;
++; O0-LABEL: ret_pair:
++; O0:       # %bb.0:
++; O0-NEXT:    movl %esi, %edx
++; O0-NEXT:    movl %edi, %eax
++; O0-NEXT:    vmovd %edx, %xmm0
++; O0-NEXT:    vmovd %eax, %xmm0
++; O0-NEXT:    retq
++  %p = insertvalue { float, float } poison, float %a, 0
++  %r = insertvalue { float, float } %p, float %b, 1
++  ret { float, float } %r
++}
++
++; Variadic doubles are passed in GPRs, and read from the GPR save area.
++declare void @variadic(i32, ...)
++
++define void @call_variadic(double %d) #1 {
++; CHECK-LABEL: call_variadic:
++; CHECK:       # %bb.0:
++; CHECK-NEXT:    pushq %rax
++; CHECK-NEXT:    movq %rdi, %rsi
++; CHECK-NEXT:    movl $1, %edi
++; CHECK-NEXT:    xorl %eax, %eax
++; CHECK-NEXT:    callq variadic@PLT
++; CHECK-NEXT:    popq %rax
++; CHECK-NEXT:    retq
++;
++; O0-LABEL: call_variadic:
++; O0:       # %bb.0:
++; O0-NEXT:    pushq %rax
++; O0-NEXT:    movq %rdi, %rsi
++; O0-NEXT:    vmovq %rsi, %xmm0
++; O0-NEXT:    xorl %eax, %eax
++; O0-NEXT:    # kill: def $al killed $al killed $eax
++; O0-NEXT:    movl $1, %edi
++; O0-NEXT:    callq variadic@PLT
++; O0-NEXT:    popq %rax
++; O0-NEXT:    retq
++  call void (i32, ...) @variadic(i32 1, double %d)
++  ret void
++}
++
++define double @va_double(i32 %n, ...) #1 {
++; CHECK-LABEL: va_double:
++; CHECK:       # %bb.0:
++; CHECK-NEXT:    movq %rsi, -{{[0-9]+}}(%rsp)
++; CHECK-NEXT:    movq %rdx, -{{[0-9]+}}(%rsp)
++; CHECK-NEXT:    movq %rcx, -{{[0-9]+}}(%rsp)
++; CHECK-NEXT:    movq %r8, -{{[0-9]+}}(%rsp)
++; CHECK-NEXT:    movq %r9, -{{[0-9]+}}(%rsp)
++; CHECK-NEXT:    movabsq $206158430216, %rax # imm = 0x3000000008
++; CHECK-NEXT:    movq %rax, -{{[0-9]+}}(%rsp)
++; CHECK-NEXT:    leaq {{[0-9]+}}(%rsp), %rax
++; CHECK-NEXT:    movq %rax, -{{[0-9]+}}(%rsp)
++; CHECK-NEXT:    leaq -{{[0-9]+}}(%rsp), %rax
++; CHECK-NEXT:    movq %rax, -{{[0-9]+}}(%rsp)
++; CHECK-NEXT:    movl -{{[0-9]+}}(%rsp), %ecx
++; CHECK-NEXT:    cmpl $48, %ecx
++; CHECK-NEXT:    jae .LBB16_2
++; CHECK-NEXT:  # %bb.1:
++; CHECK-NEXT:    movq -{{[0-9]+}}(%rsp), %rax
++; CHECK-NEXT:    addq %rcx, %rax
++; CHECK-NEXT:    addl $8, %ecx
++; CHECK-NEXT:    movl %ecx, -{{[0-9]+}}(%rsp)
++; CHECK-NEXT:    movq (%rax), %rax
++; CHECK-NEXT:    retq
++; CHECK-NEXT:  .LBB16_2:
++; CHECK-NEXT:    movq -{{[0-9]+}}(%rsp), %rax
++; CHECK-NEXT:    movq %rax, %rcx
++; CHECK-NEXT:    addq $8, %rcx
++; CHECK-NEXT:    movq %rcx, -{{[0-9]+}}(%rsp)
++; CHECK-NEXT:    movq (%rax), %rax
++; CHECK-NEXT:    retq
++;
++; O0-LABEL: va_double:
++; O0:       # %bb.0:
++; O0-NEXT:    movq %r9, -{{[0-9]+}}(%rsp)
++; O0-NEXT:    movq %r8, -{{[0-9]+}}(%rsp)
++; O0-NEXT:    movq %rcx, -{{[0-9]+}}(%rsp)
++; O0-NEXT:    movq %rdx, -{{[0-9]+}}(%rsp)
++; O0-NEXT:    movq %rsi, -{{[0-9]+}}(%rsp)
++; O0-NEXT:    leaq -{{[0-9]+}}(%rsp), %rax
++; O0-NEXT:    movq %rax, -{{[0-9]+}}(%rsp)
++; O0-NEXT:    leaq {{[0-9]+}}(%rsp), %rax
++; O0-NEXT:    movq %rax, -{{[0-9]+}}(%rsp)
++; O0-NEXT:    movl $48, -{{[0-9]+}}(%rsp)
++; O0-NEXT:    movl $8, -{{[0-9]+}}(%rsp)
++; O0-NEXT:    movl -{{[0-9]+}}(%rsp), %eax
++; O0-NEXT:    movl %eax, {{[-0-9]+}}(%r{{[sb]}}p) # 4-byte Spill
++; O0-NEXT:    cmpl $48, %eax
++; O0-NEXT:    jae .LBB16_2
++; O0-NEXT:  # %bb.1:
++; O0-NEXT:    movl {{[-0-9]+}}(%r{{[sb]}}p), %ecx # 4-byte Reload
++; O0-NEXT:    movq -{{[0-9]+}}(%rsp), %rdx
++; O0-NEXT:    movl %ecx, %eax
++; O0-NEXT:    addq %rdx, %rax
++; O0-NEXT:    addl $8, %ecx
++; O0-NEXT:    movl %ecx, -{{[0-9]+}}(%rsp)
++; O0-NEXT:    movq %rax, {{[-0-9]+}}(%r{{[sb]}}p) # 8-byte Spill
++; O0-NEXT:    jmp .LBB16_3
++; O0-NEXT:  .LBB16_2:
++; O0-NEXT:    movq -{{[0-9]+}}(%rsp), %rax
++; O0-NEXT:    movq %rax, %rcx
++; O0-NEXT:    addq $8, %rcx
++; O0-NEXT:    movq %rcx, -{{[0-9]+}}(%rsp)
++; O0-NEXT:    movq %rax, {{[-0-9]+}}(%r{{[sb]}}p) # 8-byte Spill
++; O0-NEXT:  .LBB16_3:
++; O0-NEXT:    movq {{[-0-9]+}}(%r{{[sb]}}p), %rax # 8-byte Reload
++; O0-NEXT:    movq (%rax), %rax
++; O0-NEXT:    retq
++  %ap = alloca [24 x i8], align 8
++  call void @llvm.va_start.p0(ptr %ap)
++  %d = va_arg ptr %ap, double
++  call void @llvm.va_end.p0(ptr %ap)
++  ret double %d
++}
++
++; A feature string long enough to move the subtarget key to the heap.
++define double @long_features(double %a, double %b) #4 {
++; CHECK-LABEL: long_features:
++; CHECK:       # %bb.0:
++; CHECK-NEXT:    movq %rsi, %rax
++; CHECK-NEXT:    retq
++;
++; O0-LABEL: long_features:
++; O0:       # %bb.0:
++; O0-NEXT:    movq %rsi, %rax
++; O0-NEXT:    vmovq %rax, %xmm0
++; O0-NEXT:    retq
++  ret double %b
++}
++
++attributes #0 = { nounwind "target-features"="-mmx,-sse,-sse2,-x87" }
++attributes #1 = { nounwind "target-features"="+avx2" }
++attributes #2 = { nounwind "target-features"="+avx512f,+avx512vl,+avx512bw" }
++attributes #4 = { nounwind "target-features"="-avx512bf16,-avx512bitalg,-avx512bw,-avx512cd,-avx512dq,-avx512f,-avx512fp16,-avx512ifma,-avx512vbmi,-avx512vbmi2,-avx512vl,-avx512vnni,-avx512vp2intersect,-avx512vpopcntdq,-avxifma,-avxneconvert,-avxvnni,-avxvnniint16,-avxvnniint8,-f16c,-fma,-fma4,-gfni,-kl,-pclmul,-sha,-sha512,-sm3,-sm4,-sse3,-sse4.1,-sse4.2,-sse4a,-ssse3,-vaes,-vpclmulqdq,-widekl,-xop,-avx512bf16,-avx512bitalg,-avx512bw,-avx512cd,-avx512dq,-avx512f,-avx512fp16,-avx512ifma,-avx512vbmi,-avx512vbmi2,-avx512vl,-avx512vnni,-avx512vp2intersect,-avx512vpopcntdq,-avxifma,-avxneconvert,-avxvnni,-avxvnniint16,-avxvnniint8,-f16c,-fma,-fma4,-gfni,-kl,-pclmul,-sha,-sha512,-sm3,-sm4,-sse3,-sse4.1,-sse4.2,-sse4a,-ssse3,-vaes,-vpclmulqdq,-widekl,-xop,+avx2" }
++
++!llvm.module.flags = !{!0}
++!0 = !{i32 1, !"float-abi", !"soft"}
