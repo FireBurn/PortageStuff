@@ -1,0 +1,1026 @@
+Soft float ABI with FP features (backport to 1.100.1)
+
+Lets x86_64 and aarch64 softfloat target specs set llvm-floatabi to "soft"
+and enable FP/SIMD target features per function. Floats are classified as
+INTEGER on softfloat x86_64, C-variadic FP arguments are read from the
+general-purpose save area, C-variadic arguments get the vector ABI check,
+and -Zstack-alignment is added. The LLVM version gate is lowered to 23
+because the system LLVM carries the matching backport.
+
+diff --git a/compiler/rustc_codegen_cranelift/src/lib.rs b/compiler/rustc_codegen_cranelift/src/lib.rs
+index 6629cc83..de5c5aad 100644
+--- a/compiler/rustc_codegen_cranelift/src/lib.rs
++++ b/compiler/rustc_codegen_cranelift/src/lib.rs
+@@ -137,6 +137,10 @@ impl CodegenBackend for CraneliftCodegenBackend {
+             (false, LtoCli::Unspecified | LtoCli::No) => {}
+         }
+ 
++        if sess.target.uses_soft_float_abi_with_fp_features() {
++            sess.dcx().fatal("this target's soft float ABI is not supported by Cranelift");
++        }
++
+         if sess.opts.cg.instrument_coverage() != InstrumentCoverage::No {
+             sess.dcx()
+                 .fatal("`-Cinstrument-coverage` is LLVM specific and not supported by Cranelift");
+diff --git a/compiler/rustc_codegen_gcc/src/lib.rs b/compiler/rustc_codegen_gcc/src/lib.rs
+index 7abbda4a..7b18086e 100644
+--- a/compiler/rustc_codegen_gcc/src/lib.rs
++++ b/compiler/rustc_codegen_gcc/src/lib.rs
+@@ -176,6 +176,10 @@ impl CodegenBackend for GccCodegenBackend {
+     }
+ 
+     fn init(&mut self, sess: &EarlySession) -> CodegenBackendInit {
++        if sess.target.uses_soft_float_abi_with_fp_features() {
++            sess.dcx().fatal("this target's soft float ABI is not supported by the GCC backend");
++        }
++
+         fn file_paths(sysroot_path: &Path, sess: &EarlySession) -> Vec<PathBuf> {
+             let rustlib_path = rustc_target::relative_target_rustlib_path(
+                 sysroot_path,
+diff --git a/compiler/rustc_codegen_llvm/src/context.rs b/compiler/rustc_codegen_llvm/src/context.rs
+index 0ce3bfe0..54f7c555 100644
+--- a/compiler/rustc_codegen_llvm/src/context.rs
++++ b/compiler/rustc_codegen_llvm/src/context.rs
+@@ -298,6 +298,15 @@ pub(crate) unsafe fn create_module<'ll>(
+         llvm::add_module_flag_u32(llmod, llvm::ModuleFlagMergeBehavior::Warning, "RtLibUseGOT", 1);
+     }
+ 
++    if let Some(align) = sess.opts.unstable_opts.stack_alignment {
++        llvm::add_module_flag_u32(
++            llmod,
++            llvm::ModuleFlagMergeBehavior::Error,
++            "override-stack-alignment",
++            align,
++        );
++    }
++
+     // Enable canonical jump tables if CFI is enabled. (See https://reviews.llvm.org/D65629.)
+     if sess.is_sanitizer_cfi_canonical_jump_tables_enabled() && sess.is_sanitizer_cfi_enabled() {
+         llvm::add_module_flag_u32(
+diff --git a/compiler/rustc_codegen_llvm/src/diagnostics.rs b/compiler/rustc_codegen_llvm/src/diagnostics.rs
+index 08b96770..9c93516e 100644
+--- a/compiler/rustc_codegen_llvm/src/diagnostics.rs
++++ b/compiler/rustc_codegen_llvm/src/diagnostics.rs
+@@ -14,6 +14,12 @@ pub(crate) struct SymbolAlreadyDefined<'a> {
+     pub symbol_name: &'a str,
+ }
+ 
++#[derive(Diagnostic)]
++#[diag("this target's soft float ABI needs LLVM {$version} or later")]
++pub(crate) struct SoftFloatAbiNeedsNewerLlvm {
++    pub version: String,
++}
++
+ #[derive(Diagnostic)]
+ #[diag("`-Zsanitizer=memtag` requires `-Ctarget-feature=+mte`")]
+ pub(crate) struct SanitizerMemtagRequiresMte;
+diff --git a/compiler/rustc_codegen_llvm/src/llvm_util.rs b/compiler/rustc_codegen_llvm/src/llvm_util.rs
+index 4db534b9..a6efcc3a 100644
+--- a/compiler/rustc_codegen_llvm/src/llvm_util.rs
++++ b/compiler/rustc_codegen_llvm/src/llvm_util.rs
+@@ -28,6 +28,11 @@ use crate::{diagnostics, llvm};
+ 
+ static INIT: Once = Once::new();
+ 
++/// The first LLVM that honours the `float-abi` module flag on x86-64 and AArch64 when a function
++/// enables FP or vector features. Older ones would pass those values in FP registers.
++// Gentoo: the system LLVM 23 carries the backport.
++const SOFT_FLOAT_ABI_WITH_FP_FEATURES: (u32, u32, u32) = (23, 0, 0);
++
+ pub(crate) fn init(sess: &EarlySession) {
+     unsafe {
+         // Before we touch LLVM, make sure that multithreading is enabled.
+@@ -38,6 +43,14 @@ pub(crate) fn init(sess: &EarlySession) {
+             configure_llvm(sess);
+         });
+     }
++    // Checked for every session: one process can compile for several targets.
++    if sess.target.uses_soft_float_abi_with_fp_features()
++        && get_version() < SOFT_FLOAT_ABI_WITH_FP_FEATURES
++    {
++        sess.dcx().emit_fatal(diagnostics::SoftFloatAbiNeedsNewerLlvm {
++            version: format!("{}", SOFT_FLOAT_ABI_WITH_FP_FEATURES.0),
++        });
++    }
+ }
+ 
+ fn require_inited() {
+diff --git a/compiler/rustc_codegen_llvm/src/va_arg.rs b/compiler/rustc_codegen_llvm/src/va_arg.rs
+index 8408e2ee..39ceb9cb 100644
+--- a/compiler/rustc_codegen_llvm/src/va_arg.rs
++++ b/compiler/rustc_codegen_llvm/src/va_arg.rs
+@@ -224,7 +224,10 @@ fn emit_aapcs_va_arg<'ll, 'tcx>(
+     let zero = bx.const_i32(0);
+     let offset_align = Align::from_bytes(4).unwrap();
+ 
+-    let gr_type = layout.ty.is_any_ptr() || layout.ty.is_integral();
++    // A softfloat ABI passes floating-point values in general-purpose registers, and the callee
++    // saves no FP/SIMD registers.
++    let is_soft_float_abi = bx.tcx().sess.target.rustc_abi == Some(RustcAbi::Softfloat);
++    let gr_type = layout.ty.is_any_ptr() || layout.ty.is_integral() || is_soft_float_abi;
+     let (reg_off, reg_top, slot_size) = if gr_type {
+         let nreg = layout.size.bytes().div_ceil(8);
+         (gr_offs, gr_top, nreg * 8)
+@@ -563,6 +566,16 @@ fn emit_x86_64_sysv64_va_arg<'ll, 'tcx>(
+     // ```
+     let layout = layout.peel_transparent_wrappers(bx.cx);
+ 
++    // A softfloat ABI passes floating-point values in general-purpose registers, and the callee
++    // saves no SSE registers, so classify them as the integers they travel as.
++    let is_soft_float_abi = bx.tcx().sess.target.rustc_abi == Some(RustcAbi::Softfloat);
++    let class = |p: Primitive| match p {
++        Primitive::Float(float) if is_soft_float_abi => {
++            Primitive::Int(Integer::from_size(float.size()).unwrap(), false)
++        }
++        p => p,
++    };
++
+     // AMD64-ABI 3.5.7p5: Step 1. Determine whether type may be passed
+     // in the registers. If not go to step 7.
+ 
+@@ -573,7 +586,7 @@ fn emit_x86_64_sysv64_va_arg<'ll, 'tcx>(
+     let mut num_gp_registers = 0;
+     let mut num_fp_registers = 0;
+ 
+-    let mut registers_for_primitive = |p| match p {
++    let mut registers_for_primitive = |p| match class(p) {
+         Primitive::Int(integer, _is_signed) => {
+             num_gp_registers += integer.size().bytes().div_ceil(8) as u32;
+         }
+@@ -658,7 +671,7 @@ fn emit_x86_64_sysv64_va_arg<'ll, 'tcx>(
+     let reg_save_area_v = bx.load(bx.type_ptr(), reg_save_area_ptr, dl.pointer_align().abi);
+ 
+     let reg_addr = match layout.layout.backend_repr() {
+-        BackendRepr::Scalar(scalar) => match scalar.primitive() {
++        BackendRepr::Scalar(scalar) => match class(scalar.primitive()) {
+             Primitive::Int(_, _) | Primitive::Pointer(_) => {
+                 let reg_addr = bx.inbounds_ptradd(reg_save_area_v, gp_offset_v);
+ 
+@@ -675,7 +688,7 @@ fn emit_x86_64_sysv64_va_arg<'ll, 'tcx>(
+             let align_lo = layout.field(bx.cx, 0).layout.align().abi;
+             let align_hi = layout.field(bx.cx, 1).layout.align().abi;
+ 
+-            match (scalar1.primitive(), scalar2.primitive()) {
++            match (class(scalar1.primitive()), class(scalar2.primitive())) {
+                 (Primitive::Float(_), Primitive::Float(_)) => {
+                     // SSE registers are spaced 16 bytes apart in the register save
+                     // area, we need to collect the two eightbytes together.
+@@ -704,7 +717,7 @@ fn emit_x86_64_sysv64_va_arg<'ll, 'tcx>(
+                     let gp_addr = bx.inbounds_ptradd(reg_save_area_v, gp_offset_v);
+                     let fp_addr = bx.inbounds_ptradd(reg_save_area_v, fp_offset_v);
+ 
+-                    let (reg_lo_addr, reg_hi_addr) = match scalar1.primitive() {
++                    let (reg_lo_addr, reg_hi_addr) = match class(scalar1.primitive()) {
+                         Primitive::Float(_) => (fp_addr, gp_addr),
+                         Primitive::Int(_, _) | Primitive::Pointer(_) => (gp_addr, fp_addr),
+                     };
+diff --git a/compiler/rustc_monomorphize/src/mono_checks/abi_check.rs b/compiler/rustc_monomorphize/src/mono_checks/abi_check.rs
+index 8fc069d7..04020402 100644
+--- a/compiler/rustc_monomorphize/src/mono_checks/abi_check.rs
++++ b/compiler/rustc_monomorphize/src/mono_checks/abi_check.rs
+@@ -100,6 +100,17 @@ fn do_check_simd_vector_abi<'tcx>(
+                     });
+                 }
+             }
++            UsesVectorRegisters::ScalableVector
++                if tcx.sess.target.uses_soft_float_abi_with_fp_features() =>
++            {
++                // A soft float ABI has no way to pass a scalable vector.
++                let (span, _hir_id) = loc();
++                tcx.dcx().emit_err(diagnostics::AbiErrorUnsupportedVectorType {
++                    span,
++                    ty: arg_abi.layout.ty,
++                    is_call,
++                });
++            }
+             UsesVectorRegisters::ScalableVector => {
+                 let Some(required_feature) =
+                     tcx.sess.target.features_for_correct_scalable_vector_abi()
+@@ -208,6 +219,7 @@ fn check_instance_abi<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) {
+ fn check_call_site_abi<'tcx>(
+     tcx: TyCtxt<'tcx>,
+     callee: Ty<'tcx>,
++    extra_args: &'tcx ty::List<Ty<'tcx>>,
+     caller: InstanceKind<'tcx>,
+     loc: impl Fn() -> (Span, HirId) + Copy,
+ ) {
+@@ -226,14 +238,14 @@ fn check_call_site_abi<'tcx>(
+     let callee_abi = match *callee.kind() {
+         ty::FnPtr(..) => {
+             let sig = callee.fn_sig(tcx);
+-            match tcx.fn_abi_of_fn_ptr(typing_env.as_query_input((sig, ty::List::empty()))) {
++            match tcx.fn_abi_of_fn_ptr(typing_env.as_query_input((sig, extra_args))) {
+                 Ok(callee_abi) => callee_abi,
+                 Err(err) => {
+                     codegen_handle_fn_abi_err(
+                         tcx,
+                         *err,
+                         loc().0,
+-                        FnAbiRequest::OfFnPtr { sig, extra_args: ty::List::empty() },
++                        FnAbiRequest::OfFnPtr { sig, extra_args },
+                     );
+                     // ABI failed to compute; this will not get through codegen.
+                     return;
+@@ -256,14 +268,14 @@ fn check_call_site_abi<'tcx>(
+                 // LLVM intrinsics don't have an ABI, so there is nothing to check.
+                 return;
+             }
+-            match tcx.fn_abi_of_instance(typing_env.as_query_input((instance, ty::List::empty()))) {
++            match tcx.fn_abi_of_instance(typing_env.as_query_input((instance, extra_args))) {
+                 Ok(callee_abi) => callee_abi,
+                 Err(err) => {
+                     codegen_handle_fn_abi_err(
+                         tcx,
+                         *err,
+                         loc().0,
+-                        FnAbiRequest::OfInstance { instance, extra_args: ty::List::empty() },
++                        FnAbiRequest::OfInstance { instance, extra_args },
+                     );
+                     // ABI failed to compute; this will not get through codegen.
+                     return;
+@@ -284,15 +296,31 @@ fn check_callees_abi<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>, body: &m
+     for (bb, _data) in traversal::mono_reachable(body, tcx, instance) {
+         let terminator = body.basic_blocks[bb].terminator();
+         match terminator.kind {
+-            mir::TerminatorKind::Call { ref func, ref fn_span, .. }
+-            | mir::TerminatorKind::TailCall { ref func, ref fn_span, .. } => {
++            mir::TerminatorKind::Call { ref func, ref args, ref fn_span, .. }
++            | mir::TerminatorKind::TailCall { ref func, ref args, ref fn_span, .. } => {
+                 let callee_ty = func.ty(body, tcx);
+                 let callee_ty = instance.instantiate_mir_and_normalize_erasing_regions(
+                     tcx,
+                     ty::TypingEnv::fully_monomorphized(),
+                     ty::EarlyBinder::bind(tcx, callee_ty),
+                 );
+-                check_call_site_abi(tcx, callee_ty, body.source.instance, || {
++                // Arguments a C-variadic callee receives beyond its signature are part of the call's
++                // ABI too.
++                let is_variadic = matches!(callee_ty.kind(), ty::FnDef(..) | ty::FnPtr(..))
++                    && callee_ty.fn_sig(tcx).c_variadic();
++                let extra_args = if is_variadic {
++                    let num_fixed = callee_ty.fn_sig(tcx).inputs().skip_binder().len();
++                    tcx.mk_type_list_from_iter(args.iter().skip(num_fixed).map(|arg| {
++                        instance.instantiate_mir_and_normalize_erasing_regions(
++                            tcx,
++                            ty::TypingEnv::fully_monomorphized(),
++                            ty::EarlyBinder::bind(tcx, arg.node.ty(body, tcx)),
++                        )
++                    }))
++                } else {
++                    ty::List::empty()
++                };
++                check_call_site_abi(tcx, callee_ty, extra_args, body.source.instance, || {
+                     let loc = Location {
+                         block: bb,
+                         statement_index: body.basic_blocks[bb].statements.len(),
+diff --git a/compiler/rustc_session/src/diagnostics.rs b/compiler/rustc_session/src/diagnostics.rs
+index 4ec8ca42..38a9e623 100644
+--- a/compiler/rustc_session/src/diagnostics.rs
++++ b/compiler/rustc_session/src/diagnostics.rs
+@@ -673,6 +673,17 @@ pub(crate) struct FunctionReturnThunkExternRequiresNonLargeCodeModel;
+ #[diag("`-Zindirect-branch-cs-prefix` is only supported on x86 and x86_64")]
+ pub(crate) struct IndirectBranchCsPrefixRequiresX86OrX8664;
+ 
++#[derive(Diagnostic)]
++#[diag("`-Zstack-alignment` is only supported on x86 and x86_64")]
++pub(crate) struct StackAlignmentRequiresX86OrX8664;
++
++#[derive(Diagnostic)]
++#[diag("`-Zstack-alignment={$align}` must be a power of two of at least {$min}")]
++pub(crate) struct StackAlignmentInvalid {
++    pub(crate) align: u32,
++    pub(crate) min: u32,
++}
++
+ #[derive(Diagnostic)]
+ #[diag("`-Zregparm={$regparm}` is unsupported (valid values 0-3)")]
+ pub(crate) struct UnsupportedRegparm {
+diff --git a/compiler/rustc_session/src/options.rs b/compiler/rustc_session/src/options.rs
+index 0e067130..c9770cdc 100644
+--- a/compiler/rustc_session/src/options.rs
++++ b/compiler/rustc_session/src/options.rs
+@@ -2884,6 +2884,9 @@ written to standard error output)"),
+         "location for writing split DWARF objects (`.dwo`) if enabled"),
+     split_lto_unit: Option<bool> = (None, parse_opt_bool, [TRACKED],
+         "enable LTO unit splitting (default: no)"),
++    stack_alignment: Option<u32> = (None, parse_opt_number, [TRACKED] { TARGET_MODIFIER: StackAlignment },
++        "assume the stack is aligned to N bytes at function entry, like Clang's `-mstack-alignment`.
++        It is UNSOUND to link together crates that use different values for this flag!"),
+     src_hash_algorithm: Option<SourceFileHashAlgorithm> = (None, parse_src_file_hash, [TRACKED],
+         "hash algorithm of source files in debug info (`md5`, `sha1`, or `sha256`)"),
+     #[rustc_lint_opt_deny_field_access("use `Session::stack_protector` instead of this field")]
+diff --git a/compiler/rustc_session/src/session.rs b/compiler/rustc_session/src/session.rs
+index 060e614e..2c8071ed 100644
+--- a/compiler/rustc_session/src/session.rs
++++ b/compiler/rustc_session/src/session.rs
+@@ -1795,6 +1795,16 @@ fn validate_commandline_args_with_session_available(sess: &Session) {
+         }
+     }
+ 
++    if let Some(align) = sess.opts.unstable_opts.stack_alignment {
++        if !matches!(sess.target.arch, Arch::X86 | Arch::X86_64) {
++            sess.dcx().emit_err(diagnostics::StackAlignmentRequiresX86OrX8664);
++        }
++        let min = u32::from(sess.target.pointer_width / 8);
++        if !align.is_power_of_two() || align < min {
++            sess.dcx().emit_err(diagnostics::StackAlignmentInvalid { align, min });
++        }
++    }
++
+     if let Some(regparm) = sess.opts.unstable_opts.regparm {
+         if regparm > 3 {
+             sess.dcx().emit_err(diagnostics::UnsupportedRegparm { regparm });
+diff --git a/compiler/rustc_target/src/callconv/x86_64.rs b/compiler/rustc_target/src/callconv/x86_64.rs
+index 378989a0..f6bfaf1d 100644
+--- a/compiler/rustc_target/src/callconv/x86_64.rs
++++ b/compiler/rustc_target/src/callconv/x86_64.rs
+@@ -7,7 +7,7 @@ use rustc_abi::{
+ };
+ 
+ use crate::callconv::{ArgAbi, CastTarget, FnAbi};
+-use crate::spec::HasTargetSpec;
++use crate::spec::{HasTargetSpec, RustcAbi};
+ 
+ /// Classification of "eightbyte" components.
+ // N.B., the order of the variants is from general to specific,
+@@ -26,9 +26,12 @@ struct Memory;
+ const LARGEST_VECTOR_SIZE: usize = 512;
+ const MAX_EIGHTBYTES: usize = LARGEST_VECTOR_SIZE / 64;
+ 
++/// With `softfloat`, floating-point and vector data is classified like integer data, so that no
++/// SSE register is used whatever target features are enabled.
+ fn classify_arg<'a, Ty, C>(
+     cx: &C,
+     arg: &ArgAbi<'a, Ty>,
++    softfloat: bool,
+ ) -> Result<[Option<Class>; MAX_EIGHTBYTES], Memory>
+ where
+     Ty: TyAbiInterface<'a, C> + Copy,
+@@ -39,6 +42,7 @@ where
+         layout: TyAndLayout<'a, Ty>,
+         cls: &mut [Option<Class>],
+         off: Size,
++        softfloat: bool,
+     ) -> Result<(), Memory>
+     where
+         Ty: TyAbiInterface<'a, C> + Copy,
+@@ -54,9 +58,11 @@ where
+         let mut c = match layout.backend_repr {
+             BackendRepr::Scalar(scalar) => match scalar.primitive() {
+                 Primitive::Int(..) | Primitive::Pointer(_) => Class::Int,
++                Primitive::Float(_) if softfloat => Class::Int,
+                 Primitive::Float(_) => Class::Sse,
+             },
+ 
++            BackendRepr::SimdVector { .. } if softfloat => Class::Int,
+             BackendRepr::SimdVector { .. } => Class::Sse,
+ 
+             BackendRepr::SimdScalableVector { .. } => panic!("scalable vectors are unsupported"),
+@@ -64,7 +70,7 @@ where
+             BackendRepr::ScalarPair { .. } | BackendRepr::Memory { .. } => {
+                 for i in 0..layout.fields.count() {
+                     let field_off = off + layout.fields.offset(i);
+-                    classify(cx, layout.field(cx, i), cls, field_off)?;
++                    classify(cx, layout.field(cx, i), cls, field_off, softfloat)?;
+                 }
+ 
+                 match &layout.variants {
+@@ -72,7 +78,7 @@ where
+                     Variants::Multiple { variants, .. } => {
+                         // Treat enum variants like union members.
+                         for variant_idx in variants.indices() {
+-                            classify(cx, layout.for_variant(cx, variant_idx), cls, off)?;
++                            classify(cx, layout.for_variant(cx, variant_idx), cls, off, softfloat)?;
+                         }
+                     }
+                 }
+@@ -103,7 +109,7 @@ where
+     }
+ 
+     let mut cls = [None; MAX_EIGHTBYTES];
+-    classify(cx, arg.layout, &mut cls, Size::ZERO)?;
++    classify(cx, arg.layout, &mut cls, Size::ZERO, softfloat)?;
+     if n > 2 {
+         if cls[0] != Some(Class::Sse) {
+             return Err(Memory);
+@@ -182,6 +188,7 @@ where
+ {
+     let mut int_regs = MAX_INT_REGS;
+     let mut sse_regs = MAX_SSE_REGS;
++    let softfloat = cx.target_spec().rustc_abi == Some(RustcAbi::Softfloat);
+ 
+     let mut x86_64_arg_or_ret = |arg: &mut ArgAbi<'a, Ty>, is_arg: bool| {
+         if !arg.layout.is_sized() {
+@@ -194,7 +201,7 @@ where
+             arg.make_indirect();
+             return;
+         }
+-        let mut cls_or_mem = classify_arg(cx, arg);
++        let mut cls_or_mem = classify_arg(cx, arg, softfloat);
+ 
+         if is_arg {
+             if let Ok(cls) = cls_or_mem {
+diff --git a/compiler/rustc_target/src/spec/consistency.rs b/compiler/rustc_target/src/spec/consistency.rs
+index 5f88c352..4d75a761 100644
+--- a/compiler/rustc_target/src/spec/consistency.rs
++++ b/compiler/rustc_target/src/spec/consistency.rs
+@@ -350,7 +350,14 @@ impl Target {
+                     self.llvm_abiname == LlvmAbi::Unspecified,
+                     "`llvm_abiname` is unused on x86-64"
+                 );
+-                check!(self.llvm_floatabi.is_none(), "`llvm_floatabi` is unused on x86-64");
++                // A softfloat target may name the soft float ABI, which lets its functions enable
++                // SSE and AVX without changing how they are called.
++                check!(
++                    self.llvm_floatabi.is_none()
++                        || (self.llvm_floatabi == Some(FloatAbi::Soft)
++                            && self.rustc_abi == Some(RustcAbi::Softfloat)),
++                    "`llvm_floatabi` on x86-64 must be unset, or \"soft\" with the softfloat Rust ABI"
++                );
+                 // FIXME: we do not currently set a target_abi for softfloat targets here, but we
+                 // probably should, so we already allow it.
+                 // FIXME: Ensure that target_abi = "x32" correlates with actually using that ABI.
+@@ -431,7 +438,14 @@ impl Target {
+                 )
+             }
+             Arch::AArch64 => {
+-                check!(self.llvm_floatabi.is_none(), "`llvm_floatabi` is unused on aarch64");
++                // A softfloat target may name the soft float ABI, which lets its functions enable
++                // FP and Advanced SIMD without changing how they are called.
++                check!(
++                    self.llvm_floatabi.is_none()
++                        || (self.llvm_floatabi == Some(FloatAbi::Soft)
++                            && self.rustc_abi == Some(RustcAbi::Softfloat)),
++                    "`llvm_floatabi` on aarch64 must be unset, or \"soft\" with the softfloat Rust ABI"
++                );
+                 // FIXME: Ensure that target_abi = "ilp32" correlates with actually using that ABI.
+                 // Do any of the others need a similar check?
+                 check_matches!(
+diff --git a/compiler/rustc_target/src/target_features.rs b/compiler/rustc_target/src/target_features.rs
+index e8970ea5..5d064ffa 100644
+--- a/compiler/rustc_target/src/target_features.rs
++++ b/compiler/rustc_target/src/target_features.rs
+@@ -1210,6 +1210,10 @@ impl Target {
+     }
+ 
+     pub fn features_for_correct_fixed_length_vector_abi(&self) -> &'static [(u64, &'static str)] {
++        if self.uses_soft_float_abi_with_fp_features() {
++            // LLVM splits vectors into general-purpose registers, which no C compiler matches.
++            return &[];
++        }
+         match &self.arch {
+             Arch::X86 | Arch::X86_64 => X86_FEATURES_FOR_CORRECT_FIXED_LENGTH_VECTOR_ABI,
+             Arch::AArch64 | Arch::Arm64EC => AARCH64_FEATURES_FOR_CORRECT_FIXED_LENGTH_VECTOR_ABI,
+@@ -1235,6 +1239,14 @@ impl Target {
+         }
+     }
+ 
++    /// Whether the target passes floating-point and vector values in general-purpose registers
++    /// while letting functions enable FP and vector features for their own use.
++    pub fn uses_soft_float_abi_with_fp_features(&self) -> bool {
++        matches!(self.arch, Arch::X86_64 | Arch::AArch64)
++            && self.rustc_abi == Some(RustcAbi::Softfloat)
++            && self.llvm_floatabi == Some(FloatAbi::Soft)
++    }
++
+     pub fn features_for_correct_scalable_vector_abi(&self) -> Option<&'static str> {
+         match &self.arch {
+             Arch::AArch64 | Arch::Arm64EC => Some("sve"),
+@@ -1328,6 +1340,13 @@ impl Target {
+                             incompatible: &["soft-float"],
+                         }
+                     }
++                    _ if self.uses_soft_float_abi_with_fp_features() => {
++                        // LLVM takes the ABI from the `float-abi` module flag and passes
++                        // floating-point and vector values in general-purpose registers whatever
++                        // the function's features, so functions may enable SSE and AVX.
++                        // `soft-float` would take those registers away from them.
++                        FeatureConstraints { required: &[], incompatible: &["soft-float"] }
++                    }
+                     Some(RustcAbi::Softfloat) => {
+                         // Softfloat ABI, requires corresponding target feature. That feature trumps
+                         // `x87` and all other FPU features so those do not matter.
+@@ -1361,6 +1380,12 @@ impl Target {
+                 // Aarch64 has no sane ABI specifier, and LLVM doesn't even have a way to force
+                 // the use of soft-float, so all we can do here is some crude hacks.
+                 match self.rustc_abi {
++                    _ if self.uses_soft_float_abi_with_fp_features() => {
++                        // LLVM takes the ABI from the `float-abi` module flag and passes
++                        // floating-point and vector values in general-purpose registers whatever
++                        // the function's features, so functions may enable `neon`.
++                        NOTHING
++                    }
+                     Some(RustcAbi::Softfloat) => {
+                         // LLVM will use float registers when `fp-armv8` is available, e.g. for
+                         // calls to built-ins. The only way to ensure a consistent softfloat ABI
+diff --git a/tests/assembly-llvm/c-variadic/softfloat.rs b/tests/assembly-llvm/c-variadic/softfloat.rs
+new file mode 100644
+index 00000000..df9c4e1d
+--- /dev/null
++++ b/tests/assembly-llvm/c-variadic/softfloat.rs
+@@ -0,0 +1,39 @@
++//@ add-minicore
++//@ assembly-output: emit-asm
++//@ revisions: x86_64 aarch64
++//@ [x86_64] compile-flags: --target x86_64-unknown-none
++//@ [x86_64] needs-llvm-components: x86
++//@ [aarch64] compile-flags: --target aarch64-unknown-none-softfloat
++//@ [aarch64] needs-llvm-components: aarch64
++//@ compile-flags: -Copt-level=3
++#![feature(no_core, lang_items, intrinsics, rustc_attrs)]
++#![no_core]
++#![crate_type = "lib"]
++
++// A softfloat ABI passes `f64` in a general-purpose register, so `va_arg` reads it from the
++// general-purpose register save area. The callee saves no FP/SIMD registers.
++
++extern crate minicore;
++use minicore::ffi::VaList;
++use minicore::*;
++
++#[unsafe(no_mangle)]
++unsafe extern "C" fn read_f64(ap: &mut VaList<'_>) -> f64 {
++    // CHECK-LABEL: read_f64:
++    // x86_64: movl (%rdi), %ecx
++    // x86_64-NEXT: cmpq $40, %rcx
++    // x86_64-NOT: 4(%rdi)
++    // aarch64: ldrsw x8, [x0, #24]
++    // aarch64-NOT: [x0, #28]
++    // CHECK: ret
++    ap.next_arg()
++}
++
++#[unsafe(no_mangle)]
++unsafe extern "C" fn read_i64(ap: &mut VaList<'_>) -> i64 {
++    // CHECK-LABEL: read_i64:
++    // x86_64: movl (%rdi), %ecx
++    // x86_64-NEXT: cmpq $40, %rcx
++    // aarch64: ldrsw x8, [x0, #24]
++    ap.next_arg()
++}
+diff --git a/tests/assembly-llvm/soft-float-abi-fp-features.rs b/tests/assembly-llvm/soft-float-abi-fp-features.rs
+new file mode 100644
+index 00000000..155ea1d6
+--- /dev/null
++++ b/tests/assembly-llvm/soft-float-abi-fp-features.rs
+@@ -0,0 +1,41 @@
++//! With the soft float ABI named in the target spec, floating-point values cross calls in
++//! general-purpose registers even when a function enables FP or vector features for its own use.
++//@ add-minicore
++//@ assembly-output: emit-asm
++//@ revisions: x86_64 aarch64
++//@ [x86_64] compile-flags: --target={{src-base}}/../ui/abi/x86_64-soft-float-abi.json
++//@ [x86_64] needs-llvm-components: x86
++//@ [aarch64] compile-flags: --target={{src-base}}/../ui/abi/aarch64-soft-float-abi.json
++//@ [aarch64] needs-llvm-components: aarch64
++//@ compile-flags: -Zunstable-options -Copt-level=3 --crate-type=lib
++//@ min-llvm-version: 24
++// ignore-tidy-target-specific-tests
++#![no_core]
++#![feature(no_core)]
++
++extern crate minicore;
++
++// CHECK-LABEL: second_with_vector_unit:
++#[unsafe(no_mangle)]
++#[cfg_attr(x86_64, target_feature(enable = "avx2"))]
++#[cfg_attr(aarch64, target_feature(enable = "neon"))]
++pub extern "C" fn second_with_vector_unit(_a: f64, b: f64) -> f64 {
++    // x86_64: movq %rsi, %rax
++    // aarch64: mov x0, x1
++    b
++}
++
++unsafe extern "C" {
++    safe fn external(a: f64, b: f64) -> f64;
++}
++
++// CHECK-LABEL: call_with_vector_unit:
++#[unsafe(no_mangle)]
++#[cfg_attr(x86_64, target_feature(enable = "avx2"))]
++#[cfg_attr(aarch64, target_feature(enable = "neon"))]
++pub extern "C" fn call_with_vector_unit(a: f64) -> f64 {
++    // x86_64: movq %rdi, %rsi
++    // aarch64: mov x1, x0
++    // CHECK: external
++    external(a, a)
++}
+diff --git a/tests/codegen-llvm/stack-alignment.rs b/tests/codegen-llvm/stack-alignment.rs
+new file mode 100644
+index 00000000..9f81e91b
+--- /dev/null
++++ b/tests/codegen-llvm/stack-alignment.rs
+@@ -0,0 +1,13 @@
++// Checks that `-Zstack-alignment` reaches LLVM as the `override-stack-alignment` module flag.
++//
++//@ add-minicore
++//@ compile-flags: --target x86_64-unknown-linux-gnu -Zstack-alignment=8
++//@ needs-llvm-components: x86
++
++#![crate_type = "lib"]
++#![feature(no_core)]
++#![no_core]
++
++extern crate minicore;
++
++// CHECK: !{i32 1, !"override-stack-alignment", i32 8}
+diff --git a/tests/codegen-llvm/x86_64-softfloat.rs b/tests/codegen-llvm/x86_64-softfloat.rs
+new file mode 100644
+index 00000000..64621c83
+--- /dev/null
++++ b/tests/codegen-llvm/x86_64-softfloat.rs
+@@ -0,0 +1,34 @@
++//! On a softfloat x86-64 target floating-point data is classified like integer data, so it never
++//! competes for SSE registers it would not be passed in.
++//@ add-minicore
++//@ compile-flags: --target x86_64-unknown-none -Copt-level=3 -Zmerge-functions=disabled
++//@ needs-llvm-components: x86
++#![crate_type = "lib"]
++#![feature(no_core, lang_items)]
++#![no_core]
++
++extern crate minicore;
++use minicore::*;
++
++#[repr(C)]
++pub struct PairF32 {
++    a: f32,
++    b: f32,
++}
++
++#[repr(C)]
++pub struct PairU64 {
++    a: u64,
++    b: u64,
++}
++
++// CHECK: i64 @pass_pair_f32(i64 {{[^,]*}}, i64 {{[^,]*}})
++#[no_mangle]
++extern "C" fn pass_pair_f32(p: PairF32, _tag: u64) -> PairF32 {
++    p
++}
++
++// Five doubles take five of the six integer registers, so the pair no longer fits.
++// CHECK: void @pair_after_five_doubles(double {{[^,]*}}, double {{[^,]*}}, double {{[^,]*}}, double {{[^,]*}}, double {{[^,]*}}, ptr {{.*}}byval([16 x i8])
++#[no_mangle]
++extern "C" fn pair_after_five_doubles(_: f64, _: f64, _: f64, _: f64, _: f64, _p: PairU64) {}
+diff --git a/tests/ui/abi/aarch64-soft-float-abi.json b/tests/ui/abi/aarch64-soft-float-abi.json
+new file mode 100644
+index 00000000..d4712105
+--- /dev/null
++++ b/tests/ui/abi/aarch64-soft-float-abi.json
+@@ -0,0 +1,27 @@
++{
++    "abi": "softfloat",
++    "arch": "aarch64",
++    "crt-objects-fallback": "false",
++    "data-layout": "e-m:e-p270:32:32-p271:32:32-p272:64:64-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128-Fn32",
++    "default-uwtable": true,
++    "disable-redzone": true,
++    "features": "+v8a,+strict-align,-neon,-fp-armv8",
++    "linker": "rust-lld",
++    "linker-flavor": "gnu-lld",
++    "llvm-target": "aarch64-unknown-none",
++    "max-atomic-width": 128,
++    "panic-strategy": "abort",
++    "relocation-model": "static",
++    "rustc-abi": "softfloat",
++    "stack-probes": {
++        "kind": "inline"
++    },
++    "supported-sanitizers": [
++        "kcfi",
++        "kernel-address",
++        "kernel-hwaddress"
++    ],
++    "supports-xray": true,
++    "target-pointer-width": 64,
++    "llvm-floatabi": "soft"
++}
+diff --git a/tests/ui/abi/simd-abi-checks-variadic.rs b/tests/ui/abi/simd-abi-checks-variadic.rs
+new file mode 100644
+index 00000000..c7516c7b
+--- /dev/null
++++ b/tests/ui/abi/simd-abi-checks-variadic.rs
+@@ -0,0 +1,21 @@
++//! A vector passed to a C-variadic function needs the same target feature as a named argument.
++//@ compile-flags: --crate-type=rlib --target=x86_64-unknown-linux-gnu
++//@ add-minicore
++//@ build-fail
++//@ needs-llvm-components: x86
++//@ ignore-backends: gcc
++//@ dont-require-annotations: NOTE
++#![feature(no_core)]
++#![no_core]
++
++extern crate minicore;
++use minicore::simd::Simd;
++
++unsafe extern "C" {
++    fn sink(n: i32, ...);
++}
++
++pub unsafe fn pass_avx_vector(v: Simd<i64, 4>) {
++    unsafe { sink(1, v) }
++    //~^ ERROR: requires the `avx` target feature
++}
+diff --git a/tests/ui/abi/simd-abi-checks-variadic.stderr b/tests/ui/abi/simd-abi-checks-variadic.stderr
+new file mode 100644
+index 00000000..481d9425
+--- /dev/null
++++ b/tests/ui/abi/simd-abi-checks-variadic.stderr
+@@ -0,0 +1,11 @@
++error: this function call requires the `avx` target feature, which is not enabled in the caller
++  --> $DIR/simd-abi-checks-variadic.rs:19:14
++   |
++LL |     unsafe { sink(1, v) }
++   |              ^^^^^^^^^^ function called here
++   |
++   = note: the function has type `Simd<i64, 4>` in its signature, which is passed in SIMD vector registers under the "C" ABI
++   = help: consider enabling the missing target feature globally (`-C target-feature=+avx`) or locally (`#[target_feature(enable="avx")]`)
++
++error: aborting due to 1 previous error
++
+diff --git a/tests/ui/abi/soft-float-abi-fp-features.aarch64.stderr b/tests/ui/abi/soft-float-abi-fp-features.aarch64.stderr
+new file mode 100644
+index 00000000..d73282d5
+--- /dev/null
++++ b/tests/ui/abi/soft-float-abi-fp-features.aarch64.stderr
+@@ -0,0 +1,20 @@
++error: this function definition uses SIMD vector type `Simd<i32, 4>` which is not currently supported with the chosen ABI
++  --> $DIR/soft-float-abi-fp-features.rs:27:1
++   |
++LL | pub extern "C" fn pass_by_vec(_: Simd<i32, 4>) {}
++   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ function defined here
++
++error: this function call uses SIMD vector type `Simd<i32, 4>` which is not currently supported with the chosen ABI
++  --> $DIR/soft-float-abi-fp-features.rs:35:14
++   |
++LL |     unsafe { sink(1, v) }
++   |              ^^^^^^^^^^ function called here
++
++error: this function call uses SIMD vector type `Simd<i32, 4>` which is not currently supported with the chosen ABI
++  --> $DIR/soft-float-abi-fp-features.rs:40:5
++   |
++LL |     f(v)
++   |     ^^^^ function called here
++
++error: aborting due to 3 previous errors
++
+diff --git a/tests/ui/abi/soft-float-abi-fp-features.rs b/tests/ui/abi/soft-float-abi-fp-features.rs
+new file mode 100644
+index 00000000..f0f6d9ed
+--- /dev/null
++++ b/tests/ui/abi/soft-float-abi-fp-features.rs
+@@ -0,0 +1,42 @@
++//! A target whose spec names the soft float ABI may enable FP and vector features in a function,
++//! but cannot pass a vector by value to or from a C function: it would be split into
++//! general-purpose registers, which no C compiler does.
++//@ add-minicore
++//@ revisions: x86_64 aarch64
++//@ [x86_64] compile-flags: --target={{src-base}}/abi/x86_64-soft-float-abi.json
++//@ [x86_64] needs-llvm-components: x86
++//@ [aarch64] compile-flags: --target={{src-base}}/abi/aarch64-soft-float-abi.json
++//@ [aarch64] needs-llvm-components: aarch64
++//@ compile-flags: -Zunstable-options --crate-type=rlib
++//@ min-llvm-version: 24
++//@ build-fail
++//@ ignore-backends: gcc
++// ignore-tidy-target-specific-tests
++#![no_core]
++#![feature(no_core)]
++
++extern crate minicore;
++use minicore::simd::Simd;
++
++#[cfg_attr(x86_64, target_feature(enable = "avx2"))]
++#[cfg_attr(aarch64, target_feature(enable = "neon"))]
++pub fn uses_vector_unit(x: f64) -> f64 {
++    x
++}
++
++pub extern "C" fn pass_by_vec(_: Simd<i32, 4>) {}
++//~^ ERROR: this function definition uses SIMD vector type `Simd<i32, 4>` which is not currently supported with the chosen ABI
++
++unsafe extern "C" {
++    fn sink(n: i32, ...);
++}
++
++pub unsafe fn pass_vec_variadic(v: Simd<i32, 4>) {
++    unsafe { sink(1, v) }
++    //~^ ERROR: this function call uses SIMD vector type `Simd<i32, 4>` which is not currently supported with the chosen ABI
++}
++
++pub fn call_vec_ptr(f: extern "C" fn(Simd<i32, 4>), v: Simd<i32, 4>) {
++    f(v)
++    //~^ ERROR: this function call uses SIMD vector type `Simd<i32, 4>` which is not currently supported with the chosen ABI
++}
+diff --git a/tests/ui/abi/soft-float-abi-fp-features.x86_64.stderr b/tests/ui/abi/soft-float-abi-fp-features.x86_64.stderr
+new file mode 100644
+index 00000000..d73282d5
+--- /dev/null
++++ b/tests/ui/abi/soft-float-abi-fp-features.x86_64.stderr
+@@ -0,0 +1,20 @@
++error: this function definition uses SIMD vector type `Simd<i32, 4>` which is not currently supported with the chosen ABI
++  --> $DIR/soft-float-abi-fp-features.rs:27:1
++   |
++LL | pub extern "C" fn pass_by_vec(_: Simd<i32, 4>) {}
++   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ function defined here
++
++error: this function call uses SIMD vector type `Simd<i32, 4>` which is not currently supported with the chosen ABI
++  --> $DIR/soft-float-abi-fp-features.rs:35:14
++   |
++LL |     unsafe { sink(1, v) }
++   |              ^^^^^^^^^^ function called here
++
++error: this function call uses SIMD vector type `Simd<i32, 4>` which is not currently supported with the chosen ABI
++  --> $DIR/soft-float-abi-fp-features.rs:40:5
++   |
++LL |     f(v)
++   |     ^^^^ function called here
++
++error: aborting due to 3 previous errors
++
+diff --git a/tests/ui/abi/soft-float-abi-scalable.rs b/tests/ui/abi/soft-float-abi-scalable.rs
+new file mode 100644
+index 00000000..1bcc33c0
+--- /dev/null
++++ b/tests/ui/abi/soft-float-abi-scalable.rs
+@@ -0,0 +1,23 @@
++//! A target whose spec names the soft float ABI has no way to pass a scalable vector.
++//@ add-minicore
++//@ compile-flags: --target={{src-base}}/abi/aarch64-soft-float-abi.json
++//@ compile-flags: -Zunstable-options --crate-type=rlib
++//@ needs-llvm-components: aarch64
++//@ min-llvm-version: 24
++//@ build-fail
++//@ ignore-backends: gcc
++// ignore-tidy-target-specific-tests
++#![feature(no_core, rustc_attrs)]
++#![no_core]
++
++extern crate minicore;
++use minicore::*;
++
++#[rustc_scalable_vector(4)]
++#[allow(non_camel_case_types)]
++pub struct svint32_t(i32);
++impl Copy for svint32_t {}
++
++#[target_feature(enable = "sve")]
++pub fn pass_scalable(_: svint32_t) {}
++//~^ ERROR: this function definition uses SIMD vector type `svint32_t` which is not currently supported with the chosen ABI
+diff --git a/tests/ui/abi/soft-float-abi-scalable.stderr b/tests/ui/abi/soft-float-abi-scalable.stderr
+new file mode 100644
+index 00000000..296ca1b4
+--- /dev/null
++++ b/tests/ui/abi/soft-float-abi-scalable.stderr
+@@ -0,0 +1,8 @@
++error: this function definition uses SIMD vector type `svint32_t` which is not currently supported with the chosen ABI
++  --> $DIR/soft-float-abi-scalable.rs:22:1
++   |
++LL | pub fn pass_scalable(_: svint32_t) {}
++   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ function defined here
++
++error: aborting due to 1 previous error
++
+diff --git a/tests/ui/abi/x86_64-soft-float-abi.json b/tests/ui/abi/x86_64-soft-float-abi.json
+new file mode 100644
+index 00000000..7df583fd
+--- /dev/null
++++ b/tests/ui/abi/x86_64-soft-float-abi.json
+@@ -0,0 +1,28 @@
++{
++    "arch": "x86_64",
++    "code-model": "kernel",
++    "cpu": "x86-64",
++    "crt-objects-fallback": "false",
++    "data-layout": "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128",
++    "disable-redzone": true,
++    "features": "-x87,-mmx,-sse,-sse2,-sse3,-ssse3,-sse4.1,-sse4.2,-avx,-avx2",
++    "linker": "rust-lld",
++    "linker-flavor": "gnu-lld",
++    "llvm-target": "x86_64-unknown-none-elf",
++    "max-atomic-width": 64,
++    "panic-strategy": "abort",
++    "plt-by-default": false,
++    "position-independent-executables": true,
++    "relro-level": "full",
++    "rustc-abi": "softfloat",
++    "stack-probes": {
++        "kind": "inline"
++    },
++    "static-position-independent-executables": true,
++    "supported-sanitizers": [
++        "kcfi",
++        "kernel-address"
++    ],
++    "target-pointer-width": 64,
++    "llvm-floatabi": "soft"
++}
+diff --git a/tests/ui/compile-flags/invalid/stack-alignment/invalid.aarch64.stderr b/tests/ui/compile-flags/invalid/stack-alignment/invalid.aarch64.stderr
+new file mode 100644
+index 00000000..1f7ec92a
+--- /dev/null
++++ b/tests/ui/compile-flags/invalid/stack-alignment/invalid.aarch64.stderr
+@@ -0,0 +1,4 @@
++error: `-Zstack-alignment` is only supported on x86 and x86_64
++
++error: aborting due to 1 previous error
++
+diff --git a/tests/ui/compile-flags/invalid/stack-alignment/invalid.align12.stderr b/tests/ui/compile-flags/invalid/stack-alignment/invalid.align12.stderr
+new file mode 100644
+index 00000000..367fcace
+--- /dev/null
++++ b/tests/ui/compile-flags/invalid/stack-alignment/invalid.align12.stderr
+@@ -0,0 +1,4 @@
++error: `-Zstack-alignment=12` must be a power of two of at least 8
++
++error: aborting due to 1 previous error
++
+diff --git a/tests/ui/compile-flags/invalid/stack-alignment/invalid.align4.stderr b/tests/ui/compile-flags/invalid/stack-alignment/invalid.align4.stderr
+new file mode 100644
+index 00000000..3fa5ca6c
+--- /dev/null
++++ b/tests/ui/compile-flags/invalid/stack-alignment/invalid.align4.stderr
+@@ -0,0 +1,4 @@
++error: `-Zstack-alignment=4` must be a power of two of at least 8
++
++error: aborting due to 1 previous error
++
+diff --git a/tests/ui/compile-flags/invalid/stack-alignment/invalid.rs b/tests/ui/compile-flags/invalid/stack-alignment/invalid.rs
+new file mode 100644
+index 00000000..335be0a3
+--- /dev/null
++++ b/tests/ui/compile-flags/invalid/stack-alignment/invalid.rs
+@@ -0,0 +1,21 @@
++//@ revisions: align8 align12 align4 aarch64
++//@ [align8] needs-llvm-components: x86
++//@ [align8] compile-flags: --target x86_64-unknown-linux-gnu -Zstack-alignment=8
++//@ [align8] check-pass
++//@ [align12] needs-llvm-components: x86
++//@ [align12] compile-flags: --target x86_64-unknown-linux-gnu -Zstack-alignment=12
++//@ [align12] check-fail
++//@ [align4] needs-llvm-components: x86
++//@ [align4] compile-flags: --target x86_64-unknown-linux-gnu -Zstack-alignment=4
++//@ [align4] check-fail
++//@ [aarch64] needs-llvm-components: aarch64
++//@ [aarch64] compile-flags: --target aarch64-unknown-linux-gnu -Zstack-alignment=16
++//@ [aarch64] check-fail
++
++#![feature(no_core)]
++#![no_core]
++#![no_main]
++
++//[align12]~? ERROR `-Zstack-alignment=12` must be a power of two of at least 8
++//[align4]~? ERROR `-Zstack-alignment=4` must be a power of two of at least 8
++//[aarch64]~? ERROR `-Zstack-alignment` is only supported on x86 and x86_64
+diff --git a/tests/ui/target_modifiers/auxiliary/stack_alignment_8.rs b/tests/ui/target_modifiers/auxiliary/stack_alignment_8.rs
+new file mode 100644
+index 00000000..a27a2afb
+--- /dev/null
++++ b/tests/ui/target_modifiers/auxiliary/stack_alignment_8.rs
+@@ -0,0 +1,7 @@
++//@ no-prefer-dynamic
++//@ compile-flags: --target x86_64-unknown-linux-gnu -Zstack-alignment=8
++//@ needs-llvm-components: x86
++
++#![feature(no_core)]
++#![crate_type = "rlib"]
++#![no_core]
+diff --git a/tests/ui/target_modifiers/incompatible_stack_alignment.error_generated.stderr b/tests/ui/target_modifiers/incompatible_stack_alignment.error_generated.stderr
+new file mode 100644
+index 00000000..3ba24897
+--- /dev/null
++++ b/tests/ui/target_modifiers/incompatible_stack_alignment.error_generated.stderr
+@@ -0,0 +1,9 @@
++error: mixing `-Zstack-alignment` will cause an ABI mismatch in crate `incompatible_stack_alignment`
++   |
++   = help: the `-Zstack-alignment` flag modifies the ABI so Rust crates compiled with different values of this flag cannot be used together safely
++   = note: `-Zstack-alignment` is unset in this crate which is incompatible with `-Zstack-alignment=8` in dependency `stack_alignment_8`
++   = help: set `-Zstack-alignment=8` in this crate or unset `-Zstack-alignment` in `stack_alignment_8`
++   = help: if you are sure this will not cause problems, you may use `-Cunsafe-allow-abi-mismatch=stack-alignment` to silence this error
++
++error: aborting due to 1 previous error
++
+diff --git a/tests/ui/target_modifiers/incompatible_stack_alignment.rs b/tests/ui/target_modifiers/incompatible_stack_alignment.rs
+new file mode 100644
+index 00000000..e15bebd2
+--- /dev/null
++++ b/tests/ui/target_modifiers/incompatible_stack_alignment.rs
+@@ -0,0 +1,15 @@
++//@ aux-build:stack_alignment_8.rs
++//@ compile-flags: --target x86_64-unknown-linux-gnu
++//@ needs-llvm-components: x86
++
++//@ revisions: allow_mismatch error_generated
++//@[allow_mismatch] compile-flags: -Cunsafe-allow-abi-mismatch=stack-alignment
++//@[allow_mismatch] check-pass
++
++#![feature(no_core)]
++#![crate_type = "rlib"]
++#![no_core]
++
++extern crate stack_alignment_8;
++
++//[error_generated]~? ERROR mixing `-Zstack-alignment` will cause an ABI mismatch in crate `incompatible_stack_alignment`

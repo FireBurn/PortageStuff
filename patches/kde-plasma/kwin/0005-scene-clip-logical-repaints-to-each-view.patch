@@ -1,29 +1,45 @@
-From 922e295f784878aff9e0c2f56bf1ddfb19eaf4af Mon Sep 17 00:00:00 2001
+From 184bafadca3c75c1dc63499f0da4d4132680212a Mon Sep 17 00:00:00 2001
 From: Mike Lothian <mike@fireburn.co.uk>
-Date: Tue, 15 Dec 2026 14:38:34 +0000
-Subject: [PATCH] scene: clip logical repaints to each view
+Date: Sat, 19 Dec 2026 16:46:06 +0000
+Subject: [PATCH 5/5] scene: clip logical repaints to each view
 
 Scene::addLogicalRepaint() mapped the region into every view's device
 coordinates without clipping it, so an effect repainting one output
 scheduled a frame on every other output, with damage lying entirely off
-those outputs. Item repaints already clip to the view's device rect; do
-the same here.
+those outputs. Hovering a floating panel on one screen made the sliding
+and fading popup effects page-flip every other screen for the whole
+animation. Item repaints already clip to the view's device rect; do the
+same here.
+
+The zoom effect draws every output's content on each output, so while it
+is active repaints are not clipped.
 
 Signed-off-by: Mike Lothian <mike@fireburn.co.uk>
 ---
- src/scene/scene.cpp | 2 +-
- 1 file changed, 1 insertion(+), 1 deletion(-)
+ src/scene/scene.cpp | 6 ++++++
+ 1 file changed, 6 insertions(+)
 
 diff --git a/src/scene/scene.cpp b/src/scene/scene.cpp
-index f3aedbf196..91ddfbf67a 100644
+index f3aedbf196..714dc54175 100644
 --- a/src/scene/scene.cpp
 +++ b/src/scene/scene.cpp
-@@ -714,7 +714,7 @@ void Scene::addLogicalRepaint(const Region &logicalRegion)
- 
+@@ -11,6 +11,7 @@
+ #include "core/renderdevice.h"
+ #include "core/renderviewport.h"
+ #include "effect/effect.h"
++#include "effect/effecthandler.h"
+ #include "scene/cursoritem.h"
+ #include "scene/item.h"
+ #include "scene/itemrenderer.h"
+@@ -715,6 +716,11 @@ void Scene::addLogicalRepaint(const Region &logicalRegion)
  void Scene::addLogicalRepaint(RenderView *view, const Region &logicalRegion)
  {
--    Region dirtyRegion = view->mapToDeviceCoordinatesAligned(logicalRegion);
-+    const Region dirtyRegion = view->mapToDeviceCoordinatesAligned(logicalRegion) & view->deviceRect();
+     Region dirtyRegion = view->mapToDeviceCoordinatesAligned(logicalRegion);
++    // The zoom effect draws every output's content on each output, so while it is active a
++    // repaint has to reach outputs it doesn't geometrically touch.
++    if (!effects || !effects->isEffectActive(QStringLiteral("zoom"))) {
++        dirtyRegion &= view->deviceRect();
++    }
      if (!dirtyRegion.isEmpty()) {
          view->addDeviceRepaint(dirtyRegion);
      }

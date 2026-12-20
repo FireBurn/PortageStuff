@@ -1,0 +1,546 @@
+From 82920eea8f89ad93fa732f353be28ac429ec1aba Mon Sep 17 00:00:00 2001
+From: Mike Lothian <mike@fireburn.co.uk>
+Date: Sat, 19 Dec 2026 16:46:06 +0000
+Subject: [PATCH 4/5] backends/drm: send FB_DAMAGE_CLIPS for rendered frames
+
+KWin always set FB_DAMAGE_CLIPS to 0, which tells the driver the whole
+plane changed on every commit. Drivers that copy or encode the
+framebuffer use the clips to limit that work: USB display adapters (udl,
+gud, DisplayLink), simpledrm's format conversion, virtual GPUs, and panel
+self-refresh selective update. With no clips they process the entire
+frame even when only a cursor blinked, which on a USB display costs both
+CPU time and link bandwidth.
+
+The clips are relative to the buffer the kernel last accepted for the
+plane, and that is only known when the commit is submitted: the commit
+thread merges ready commits, reorders them, and drops all pending ones
+when a commit fails. Creating the blob when the frame is prepared sends
+damage measured against a buffer that may never have reached the
+kernel, which leaves stale content on screen with drivers that copy
+only the damaged area.
+
+So a commit records each plane's damage together with the buffer it was
+measured against, and doCommit() resolves it: if that buffer is the one
+the plane last committed, the damage is sent; if the plane keeps its
+buffer, an empty (1x1) clip is sent; otherwise the plane gets a full
+update. Merging unites the damage only when the later commit was rendered
+on top of the earlier one's buffer. This covers merged, dropped and
+modeset commits and frames that were rendered but never presented
+without any further bookkeeping. The damage only counts when it was
+measured against the frame rendered just before, so a test buffer, a new
+surface, a frame whose buffer failed to import or a cleared damage
+journal all lead to a full update. A frame that was started but never
+finished counts as lost too.
+
+Test commits, modesets and commits carrying modeset properties, direct
+scanout and async flips keep the full update; kernels before 6.11
+reject a changed damage blob in an async flip. Damage covering the whole
+buffer is sent as a full update too, which needs no blob. The plane remembers its committed buffer by weak reference so the
+commit thread never releases a framebuffer, and the property ids are
+taken when the commit is prepared, not read on the commit thread.
+
+Signed-off-by: Mike Lothian <mike@fireburn.co.uk>
+---
+ src/backends/drm/drm_commit.cpp            | 95 ++++++++++++++++++++++
+ src/backends/drm/drm_commit.h              | 18 ++++
+ src/backends/drm/drm_egl_layer.cpp         | 13 +++
+ src/backends/drm/drm_egl_layer.h           |  2 +
+ src/backends/drm/drm_egl_layer_surface.cpp | 41 ++++++++++
+ src/backends/drm/drm_egl_layer_surface.h   | 10 +++
+ src/backends/drm/drm_layer.cpp             | 10 +++
+ src/backends/drm/drm_layer.h               |  7 ++
+ src/backends/drm/drm_pipeline.cpp          |  6 ++
+ src/backends/drm/drm_plane.cpp             | 18 ++++
+ src/backends/drm/drm_plane.h               | 13 +++
+ 11 files changed, 233 insertions(+)
+
+diff --git a/src/backends/drm/drm_commit.cpp b/src/backends/drm/drm_commit.cpp
+index 9bae7bb908..fce53c71cd 100644
+--- a/src/backends/drm/drm_commit.cpp
++++ b/src/backends/drm/drm_commit.cpp
+@@ -14,6 +14,7 @@
+ #include "drm_crtc.h"
+ #include "drm_gpu.h"
+ #include "drm_object.h"
++#include "drm_plane.h"
+ #include "drm_property.h"
+ 
+ #include <QCoreApplication>
+@@ -140,6 +141,18 @@ void DrmAtomicCommit::addBuffer(DrmPlane *plane, const std::shared_ptr<DrmFrameb
+     }
+ }
+ 
++void DrmAtomicCommit::setFbDamage(DrmPlane *plane, const std::shared_ptr<DrmFramebuffer> &base, const std::optional<Region> &damage)
++{
++    // The ids are read here, on the thread that owns the plane's properties; the commit
++    // thread only writes the value.
++    m_fbDamage[plane] = FbDamage{
++        .base = base,
++        .region = damage,
++        .objectId = plane->id(),
++        .propertyId = plane->fbDamage.propId(),
++    };
++}
++
+ void DrmAtomicCommit::setVrr(DrmCrtc *crtc, bool vrr)
+ {
+     addProperty(crtc->vrrEnabled, vrr ? 1 : 0);
+@@ -185,6 +198,8 @@ std::expected<void, OutputError> DrmAtomicCommit::commitModeset()
+ 
+ std::expected<void, OutputError> DrmAtomicCommit::doCommit(uint32_t flags)
+ {
++    const bool testOnly = flags & DRM_MODE_ATOMIC_TEST_ONLY;
++    resolveFbDamage(testOnly || (flags & DRM_MODE_ATOMIC_ALLOW_MODESET));
+     std::vector<uint32_t> objects;
+     std::vector<uint32_t> propertyCounts;
+     std::vector<uint32_t> propertyIds;
+@@ -219,9 +234,65 @@ std::expected<void, OutputError> DrmAtomicCommit::doCommit(uint32_t flags)
+     if (!success) {
+         return errnoToError();
+     }
++    if (!testOnly) {
++        for (const auto &[plane, buffer] : m_buffers) {
++            plane->setCommittedBuffer(buffer);
++        }
++    }
+     return {};
+ }
+ 
++static std::shared_ptr<DrmBlob> createDamageBlob(DrmGpu *gpu, const Region &damage)
++{
++    // Drivers walk the list on every commit, so past a handful of rectangles the
++    // bounding box is cheaper for them.
++    static constexpr qsizetype s_maxRects = 16;
++    const auto toDrm = [](const Rect &r) {
++        return drm_mode_rect{
++            .x1 = r.left(),
++            .y1 = r.top(),
++            .x2 = r.right(),
++            .y2 = r.bottom(),
++        };
++    };
++    std::vector<drm_mode_rect> rects;
++    if (damage.isEmpty()) {
++        // The kernel rejects an empty blob, and no blob means a full update.
++        rects.push_back(drm_mode_rect{.x1 = 0, .y1 = 0, .x2 = 1, .y2 = 1});
++    } else if (damage.rects().size() > s_maxRects) {
++        rects.push_back(toDrm(damage.boundingRect()));
++    } else {
++        for (const Rect &r : damage.rects()) {
++            rects.push_back(toDrm(r));
++        }
++    }
++    return DrmBlob::create(gpu, rects.data(), rects.size() * sizeof(drm_mode_rect));
++}
++
++void DrmAtomicCommit::resolveFbDamage(bool fullUpdate)
++{
++    for (auto &[plane, damage] : m_fbDamage) {
++        std::shared_ptr<DrmBlob> blob;
++        const auto buffer = m_buffers.find(plane);
++        // Tests and modesets always use the full update. Kernels before 6.11 reject a changed
++        // damage blob in an async flip, so a tearing commit keeps it too.
++        if (!fullUpdate && !isTearing() && buffer != m_buffers.end() && buffer->second && buffer->second->buffer()) {
++            const Rect bufferRect(QPoint(), buffer->second->buffer()->size());
++            if (plane->isCommittedBuffer(buffer->second)) {
++                // Re-committing the shown buffer, as the amdgpu pageflip workaround does.
++                blob = createDamageBlob(m_gpu, Region());
++            } else if (damage.region && plane->isCommittedBuffer(damage.base) && !damage.region->contains(bufferRect)) {
++                // The damage is only valid against the buffer the kernel holds now. A merged,
++                // dropped or modeset commit in between means it was measured against another.
++                // Damage covering the whole buffer is left as a full update, which needs no blob.
++                blob = createDamageBlob(m_gpu, damage.region->intersected(bufferRect));
++            }
++        }
++        m_properties[damage.objectId][damage.propertyId] = blob ? blob->blobId() : 0;
++        damage.blob = blob;
++    }
++}
++
+ void DrmAtomicCommit::pageFlipped(std::chrono::nanoseconds timestamp)
+ {
+     Q_ASSERT(QThread::currentThread() == QCoreApplication::instance()->thread());
+@@ -280,6 +351,30 @@ const std::unordered_set<DrmPlane *> &DrmAtomicCommit::modifiedPlanes() const
+ 
+ void DrmAtomicCommit::merge(DrmAtomicCommit *onTop)
+ {
++    for (DrmPlane *plane : onTop->m_planes) {
++        const auto other = onTop->m_fbDamage.find(plane);
++        if (!m_planes.contains(plane)) {
++            if (other != onTop->m_fbDamage.end()) {
++                m_fbDamage[plane] = other->second;
++            } else {
++                m_fbDamage.erase(plane);
++            }
++            continue;
++        }
++        // Both commits change this plane. The merged damage is the union only if onTop's
++        // damage was measured against the buffer this commit puts on the plane.
++        auto own = m_fbDamage.find(plane);
++        const auto ownBuffer = m_buffers.find(plane);
++        const bool chained = own != m_fbDamage.end() && own->second.region
++            && other != onTop->m_fbDamage.end() && other->second.region
++            && ownBuffer != m_buffers.end() && ownBuffer->second
++            && !other->second.base.owner_before(ownBuffer->second) && !ownBuffer->second.owner_before(other->second.base);
++        if (chained) {
++            *own->second.region |= *other->second.region;
++        } else if (own != m_fbDamage.end()) {
++            own->second.region.reset();
++        }
++    }
+     for (const auto &[obj, properties] : onTop->m_properties) {
+         auto &ownProperties = m_properties[obj];
+         for (const auto &[prop, value] : properties) {
+diff --git a/src/backends/drm/drm_commit.h b/src/backends/drm/drm_commit.h
+index 9c5abd8fa4..fafa5b6d59 100644
+--- a/src/backends/drm/drm_commit.h
++++ b/src/backends/drm/drm_commit.h
+@@ -18,6 +18,7 @@
+ #include <unordered_set>
+ 
+ #include "core/backendoutput.h"
++#include "core/region.h"
+ #include "core/renderloop.h"
+ #include "drm_pointer.h"
+ #include "drm_property.h"
+@@ -76,6 +77,13 @@ public:
+     }
+     void addBlob(const DrmProperty &prop, const std::shared_ptr<DrmBlob> &blob);
+     void addBuffer(DrmPlane *plane, const std::shared_ptr<DrmFramebuffer> &buffer, const std::shared_ptr<OutputFrame> &frame);
++    /**
++     * The part of the plane's new buffer that differs from @p base, in buffer coordinates, or
++     * std::nullopt if that isn't known. It becomes FB_DAMAGE_CLIPS only if @p base is still
++     * the plane's committed buffer when this is committed; otherwise the plane gets a full
++     * update.
++     */
++    void setFbDamage(DrmPlane *plane, const std::shared_ptr<DrmFramebuffer> &base, const std::optional<Region> &damage);
+     void setVrr(DrmCrtc *crtc, bool vrr);
+     void setPresentationMode(PresentationMode mode);
+ 
+@@ -108,6 +116,7 @@ public:
+ 
+ private:
+     std::expected<void, OutputError> doCommit(uint32_t flags);
++    void resolveFbDamage(bool fullUpdate);
+ 
+     const QList<DrmPipeline *> m_pipelines;
+     std::optional<std::chrono::steady_clock::time_point> m_targetPageflipTime;
+@@ -115,6 +124,15 @@ private:
+     std::unordered_map<const DrmProperty *, std::shared_ptr<DrmBlob>> m_blobs;
+     std::unordered_map<DrmPlane *, std::shared_ptr<DrmFramebuffer>> m_buffers;
+     std::unordered_map<DrmPlane *, std::shared_ptr<OutputFrame>> m_frames;
++    struct FbDamage
++    {
++        std::weak_ptr<DrmFramebuffer> base;
++        std::optional<Region> region;
++        uint32_t objectId = 0;
++        uint32_t propertyId = 0;
++        std::shared_ptr<DrmBlob> blob;
++    };
++    std::unordered_map<DrmPlane *, FbDamage> m_fbDamage;
+     std::unordered_set<DrmPlane *> m_planes;
+     std::optional<bool> m_vrr;
+     std::unordered_map<uint32_t /* object */, std::unordered_map<uint32_t /* property */, uint64_t /* value */>> m_properties;
+diff --git a/src/backends/drm/drm_egl_layer.cpp b/src/backends/drm/drm_egl_layer.cpp
+index f7c02b7438..9f66814c13 100644
+--- a/src/backends/drm/drm_egl_layer.cpp
++++ b/src/backends/drm/drm_egl_layer.cpp
+@@ -149,6 +149,19 @@ SurfaceItem *EglGbmLayer::presentedDirectScanoutItem() const
+     return m_scanoutBuffer ? m_scanoutCandidate.data() : nullptr;
+ }
+ 
++std::shared_ptr<DrmFramebuffer> EglGbmLayer::damageBase() const
++{
++    return m_surface.damageBase();
++}
++
++std::optional<Region> EglGbmLayer::bufferDamage() const
++{
++    if (m_scanoutBuffer) {
++        return std::nullopt;
++    }
++    return m_surface.bufferDamage();
++}
++
+ std::shared_ptr<DrmFramebuffer> EglGbmLayer::currentBuffer() const
+ {
+     return m_scanoutBuffer ? m_scanoutBuffer : m_surface.currentBuffer();
+diff --git a/src/backends/drm/drm_egl_layer.h b/src/backends/drm/drm_egl_layer.h
+index 74238da73a..dfb04f8df7 100644
+--- a/src/backends/drm/drm_egl_layer.h
++++ b/src/backends/drm/drm_egl_layer.h
+@@ -32,6 +32,8 @@ public:
+     bool endFrame(const Region &renderedDeviceRegion, const Region &damagedDeviceRegion, OutputFrame *frame) override;
+     bool preparePresentationTest() override;
+     std::shared_ptr<DrmFramebuffer> currentBuffer() const override;
++    std::shared_ptr<DrmFramebuffer> damageBase() const override;
++    std::optional<Region> bufferDamage() const override;
+     void releaseBuffers() override;
+ 
+ private:
+diff --git a/src/backends/drm/drm_egl_layer_surface.cpp b/src/backends/drm/drm_egl_layer_surface.cpp
+index 9c6bb41044..dcd84e7845 100644
+--- a/src/backends/drm/drm_egl_layer_surface.cpp
++++ b/src/backends/drm/drm_egl_layer_surface.cpp
+@@ -72,6 +72,7 @@ void EglGbmLayerSurface::destroyResources()
+ {
+     m_surface = {};
+     m_oldSurface = {};
++    m_damageBase.reset();
+ }
+ 
+ std::optional<OutputLayerBeginFrameInfo> EglGbmLayerSurface::startRendering(const QSize &bufferSize, OutputTransform transformation,
+@@ -83,6 +84,12 @@ std::optional<OutputLayerBeginFrameInfo> EglGbmLayerSurface::startRendering(cons
+                                                                             double scale, BackendOutput::ColorPowerTradeoff tradeoff,
+                                                                             bool useShadowBuffer, uint32_t requiredAlphaBits)
+ {
++    // The compositor takes the scene's damage before starting a frame, so a frame that never
++    // reached endRendering() lost it.
++    if (m_renderPending) {
++        m_damageLost = true;
++    }
++    m_renderPending = true;
+     if (!checkSurface(bufferSize, formats, tradeoff, requiredAlphaBits)) {
+         return std::nullopt;
+     }
+@@ -99,6 +106,7 @@ std::optional<OutputLayerBeginFrameInfo> EglGbmLayerSurface::startRendering(cons
+ 
+     if (slot->framebuffer()->colorAttachment()->contentTransform() != transformation) {
+         m_surface->damageJournal.clear();
++        m_damageLost = true;
+     }
+     slot->framebuffer()->colorAttachment()->setContentTransform(transformation);
+     m_surface->currentSlot = slot;
+@@ -111,6 +119,7 @@ std::optional<OutputLayerBeginFrameInfo> EglGbmLayerSurface::startRendering(cons
+         || m_surface->wireTransfer != wireTransfer) {
+         m_surface->damageJournal.clear();
+         m_surface->shadowDamageJournal.clear();
++        m_damageLost = true;
+         m_surface->needsShadowBuffer = useShadowBuffer;
+         m_surface->blendingColor = blendingColor;
+         m_surface->layerBlendingColor = layerBlendingColor;
+@@ -228,6 +237,7 @@ static GLVertexBuffer *uploadGeometry(const Region &devicePixels, const QSize &f
+ 
+ bool EglGbmLayerSurface::endRendering(const Region &damagedDeviceRegion, OutputFrame *frame)
+ {
++    m_renderPending = false;
+     if (m_surface->needsShadowBuffer) {
+         const Region deviceRepaint = damagedDeviceRegion | m_surface->damageJournal.accumulate(m_surface->currentSlot->age(), Region::infinite());
+         m_surface->damageJournal.add(damagedDeviceRegion);
+@@ -277,9 +287,21 @@ bool EglGbmLayerSurface::endRendering(const Region &damagedDeviceRegion, OutputF
+     m_surface->gbmSwapchain->release(m_surface->currentSlot, sourceFence.fileDescriptor().duplicate());
+     const auto buffer = importBuffer(m_surface.get(), m_surface->currentSlot.get(), sourceFence.takeFileDescriptor(), frame, damagedDeviceRegion);
+     if (buffer) {
++        const OutputTransform mapping = m_surface->currentSlot->framebuffer()->colorAttachment()->contentTransform().combine(OutputTransform::FlipY);
++        const QSize orientedSize = mapping.map(m_surface->gbmSwapchain->size());
++        // The damage only describes the difference from the frame rendered before this one. A
++        // frame lost in between took its damage with it, and a test buffer or a new surface
++        // was never rendered here at all.
++        const auto &previous = m_surface->currentFramebuffer;
++        const bool rendered = previous && !m_damageTarget.owner_before(previous) && !previous.owner_before(m_damageTarget);
++        m_damageBase = rendered && !m_damageLost ? previous : nullptr;
++        m_damageTarget = buffer;
++        m_damageLost = false;
++        m_bufferDamage = mapping.map(damagedDeviceRegion, orientedSize);
+         m_surface->currentFramebuffer = buffer;
+         return true;
+     } else {
++        m_damageLost = true;
+         return false;
+     }
+ }
+@@ -294,6 +316,23 @@ std::shared_ptr<DrmFramebuffer> EglGbmLayerSurface::currentBuffer() const
+     return m_surface ? m_surface->currentFramebuffer : nullptr;
+ }
+ 
++std::shared_ptr<DrmFramebuffer> EglGbmLayerSurface::damageBase() const
++{
++    return m_damageBase.lock();
++}
++
++std::optional<Region> EglGbmLayerSurface::bufferDamage() const
++{
++    if (!m_surface || !m_surface->currentFramebuffer) {
++        return std::nullopt;
++    }
++    // A test buffer can replace the rendered one; the damage describes only the latter.
++    if (m_damageTarget.owner_before(m_surface->currentFramebuffer) || m_surface->currentFramebuffer.owner_before(m_damageTarget)) {
++        return std::nullopt;
++    }
++    return m_bufferDamage;
++}
++
+ const std::shared_ptr<ColorDescription> &EglGbmLayerSurface::colorDescription() const
+ {
+     if (m_surface) {
+@@ -324,6 +363,7 @@ void EglGbmLayerSurface::forgetDamage()
+         m_surface->damageJournal.clear();
+         m_surface->shadowDamageJournal.clear();
+     }
++    m_damageLost = true;
+ }
+ 
+ bool EglGbmLayerSurface::checkSurface(const QSize &size, const FormatModifierMap &formats, BackendOutput::ColorPowerTradeoff tradeoff, uint32_t requiredAlphaBits)
+@@ -344,6 +384,7 @@ bool EglGbmLayerSurface::checkSurface(const QSize &size, const FormatModifierMap
+         if (m_oldSurface) {
+             // FIXME: Use absolute frame sequence numbers for indexing the DamageJournal
+             m_oldSurface->damageJournal.clear();
++            m_damageLost = true;
+             m_oldSurface->shadowDamageJournal.clear();
+             m_oldSurface->gbmSwapchain->resetBufferAge();
+             if (m_oldSurface->shadowSwapchain) {
+diff --git a/src/backends/drm/drm_egl_layer_surface.h b/src/backends/drm/drm_egl_layer_surface.h
+index b091a2f8c4..cbca3bb25b 100644
+--- a/src/backends/drm/drm_egl_layer_surface.h
++++ b/src/backends/drm/drm_egl_layer_surface.h
+@@ -67,6 +67,8 @@ public:
+     void forgetDamage();
+ 
+     std::shared_ptr<DrmFramebuffer> currentBuffer() const;
++    std::shared_ptr<DrmFramebuffer> damageBase() const;
++    std::optional<Region> bufferDamage() const;
+     const std::shared_ptr<ColorDescription> &colorDescription() const;
+ 
+ private:
+@@ -122,6 +124,14 @@ private:
+ 
+     std::unique_ptr<Surface> m_surface;
+     std::unique_ptr<Surface> m_oldSurface;
++    // The last rendered frame's damage, the buffer it was measured against and the buffer it
++    // describes. A lost frame or a cleared damage journal leaves it unknown until a frame has
++    // been rendered on top of a known one.
++    std::weak_ptr<DrmFramebuffer> m_damageBase;
++    std::weak_ptr<DrmFramebuffer> m_damageTarget;
++    Region m_bufferDamage;
++    bool m_damageLost = false;
++    bool m_renderPending = false;
+ 
+     DrmGpu *const m_gpu;
+     EglGbmBackend *const m_eglBackend;
+diff --git a/src/backends/drm/drm_layer.cpp b/src/backends/drm/drm_layer.cpp
+index 8638df4454..3842bf7f0c 100644
+--- a/src/backends/drm/drm_layer.cpp
++++ b/src/backends/drm/drm_layer.cpp
+@@ -94,6 +94,16 @@ DrmPipelineLayer::DrmPipelineLayer(DrmPlane::TypeIndex type)
+ {
+ }
+ 
++std::shared_ptr<DrmFramebuffer> DrmPipelineLayer::damageBase() const
++{
++    return nullptr;
++}
++
++std::optional<Region> DrmPipelineLayer::bufferDamage() const
++{
++    return std::nullopt;
++}
++
+ DrmPlane *DrmPipelineLayer::plane() const
+ {
+     return m_plane;
+diff --git a/src/backends/drm/drm_layer.h b/src/backends/drm/drm_layer.h
+index c5129c9cdb..74a225a4b9 100644
+--- a/src/backends/drm/drm_layer.h
++++ b/src/backends/drm/drm_layer.h
+@@ -42,6 +42,13 @@ public:
+     FormatModifierMap supportedAsyncDrmFormats() const override;
+ 
+     virtual std::shared_ptr<DrmFramebuffer> currentBuffer() const = 0;
++    /**
++     * The buffer this layer rendered currentBuffer() on top of, and the part of currentBuffer()
++     * that differs from it in buffer coordinates. The damage is std::nullopt if it isn't known,
++     * as for direct scanout.
++     */
++    virtual std::shared_ptr<DrmFramebuffer> damageBase() const;
++    virtual std::optional<Region> bufferDamage() const;
+ 
+     DrmPlane *plane() const;
+ 
+diff --git a/src/backends/drm/drm_pipeline.cpp b/src/backends/drm/drm_pipeline.cpp
+index 3a69f8d28a..bee742db92 100644
+--- a/src/backends/drm/drm_pipeline.cpp
++++ b/src/backends/drm/drm_pipeline.cpp
+@@ -292,7 +292,13 @@ std::expected<void, OutputError> DrmPipeline::prepareAtomicPlane(DrmAtomicCommit
+         commit->addProperty(plane->zpos, layer->zpos());
+     }
+     if (plane->fbDamage.isValid()) {
++        // A full update unless the commit resolves the damage when it is submitted: only then
++        // is it known which buffer the kernel is replacing. A commit that also changes the mode,
++        // colorimetry or HDR metadata always gets the full update.
+         commit->addProperty(plane->fbDamage, 0);
++        if (!m_pending.needsModesetProperties) {
++            commit->setFbDamage(plane, layer->damageBase(), layer->bufferDamage());
++        }
+     }
+ 
+     const auto colorPipelines = plane->colorPipelines();
+diff --git a/src/backends/drm/drm_plane.cpp b/src/backends/drm/drm_plane.cpp
+index ca2104a160..360ba5143c 100644
+--- a/src/backends/drm/drm_plane.cpp
++++ b/src/backends/drm/drm_plane.cpp
+@@ -237,6 +237,24 @@ FormatModifierMap DrmPlane::tearingFormats() const
+     return m_supportedTearingFormats;
+ }
+ 
++bool DrmPlane::isCommittedBuffer(const std::shared_ptr<DrmFramebuffer> &buffer) const
++{
++    std::lock_guard lock(m_committedMutex);
++    return buffer && !m_committed.owner_before(buffer) && !buffer.owner_before(m_committed);
++}
++
++bool DrmPlane::isCommittedBuffer(const std::weak_ptr<DrmFramebuffer> &buffer) const
++{
++    std::lock_guard lock(m_committedMutex);
++    return !buffer.expired() && !m_committed.owner_before(buffer) && !buffer.owner_before(m_committed);
++}
++
++void DrmPlane::setCommittedBuffer(const std::shared_ptr<DrmFramebuffer> &buffer)
++{
++    std::lock_guard lock(m_committedMutex);
++    m_committed = buffer;
++}
++
+ std::shared_ptr<DrmFramebuffer> DrmPlane::currentBuffer() const
+ {
+     return m_current;
+diff --git a/src/backends/drm/drm_plane.h b/src/backends/drm/drm_plane.h
+index 80f5602272..3bde1da19a 100644
+--- a/src/backends/drm/drm_plane.h
++++ b/src/backends/drm/drm_plane.h
+@@ -19,6 +19,7 @@
+ #include <QSize>
+ #include <deque>
+ #include <memory>
++#include <mutex>
+ #include <qobjectdefs.h>
+ 
+ namespace KWin
+@@ -47,6 +48,16 @@ public:
+     bool supportsTransformation(OutputTransform transform) const;
+ 
+     std::shared_ptr<DrmFramebuffer> currentBuffer() const;
++    /**
++     * Whether @p buffer is the buffer of the last commit the kernel accepted for this plane,
++     * which may not have been presented yet. FB_DAMAGE_CLIPS is relative to it.
++     *
++     * The plane doesn't keep that buffer alive: the commit thread records it, and must never
++     * drop the last reference to a framebuffer.
++     */
++    bool isCommittedBuffer(const std::shared_ptr<DrmFramebuffer> &buffer) const;
++    bool isCommittedBuffer(const std::weak_ptr<DrmFramebuffer> &buffer) const;
++    void setCommittedBuffer(const std::shared_ptr<DrmFramebuffer> &buffer);
+     void setCurrentBuffer(const std::shared_ptr<DrmFramebuffer> &b);
+     void releaseCurrentBuffer();
+ 
+@@ -114,6 +125,8 @@ public:
+ 
+ private:
+     std::shared_ptr<DrmFramebuffer> m_current;
++    mutable std::mutex m_committedMutex;
++    std::weak_ptr<DrmFramebuffer> m_committed;
+     std::deque<std::shared_ptr<DrmFramebufferData>> m_lastBuffers;
+ 
+     FormatModifierMap m_supportedFormats;
+-- 
+2.56.1
+
