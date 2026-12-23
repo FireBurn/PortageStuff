@@ -1,0 +1,78 @@
+From: Mike Lothian <mike@fireburn.co.uk>
+Subject: [PATCH] backends/drm: render directly into buffers of display devices without a GPU
+
+---
+diff --git a/src/backends/drm/drm_egl_layer_surface.cpp b/src/backends/drm/drm_egl_layer_surface.cpp
+index dcd84e7845..2a6b8dbd6e 100644
+--- a/src/backends/drm/drm_egl_layer_surface.cpp
++++ b/src/backends/drm/drm_egl_layer_surface.cpp
+@@ -414,6 +414,7 @@ bool EglGbmLayerSurface::doesSurfaceFit(Surface *surface, const QSize &size, con
+     }
+     switch (surface->importMode) {
+     case MultiGpuImportMode::None:
++    case MultiGpuImportMode::DisplayBuffer:
+         return formats.containsFormat(surface->gbmSwapchain->format(), surface->gbmSwapchain->modifier());
+     case MultiGpuImportMode::DumbBuffer:
+         return formats.contains(surface->importDumbSwapchain->format());
+@@ -471,6 +472,14 @@ std::unique_ptr<EglGbmLayerSurface::Surface> EglGbmLayerSurface::createSurface(c
+         // qCDebug(KWIN_DRM) << "chose egl import with format" << formatName(surface->gbmSwapchain->format()).name << "and modifier" << surface->gbmSwapchain->modifier();
+         return surface;
+     }
++    // If the display device can't render, it can't pull the image over by itself either. It usually
++    // reads its buffers with the CPU though, so they're in system memory that our GPU can write to.
++    if (bufferTarget == BufferTarget::Normal && (!device || device->isSoftwareDevice()) && !m_eglBackend->renderDevice()->isSoftwareDevice()) {
++        if (auto surface = doTestFormats(sortedFormats, MultiGpuImportMode::DisplayBuffer)) {
++            qCDebug(KWIN_DRM) << "chose rendering to display device buffers with format" << formatName(surface->gbmSwapchain->format()).name;
++            return surface;
++        }
++    }
+     if (auto surface = doTestFormats(sortedFormats, MultiGpuImportMode::DumbBuffer)) {
+         qCDebug(KWIN_DRM) << "chose cpu import with format" << formatName(surface->gbmSwapchain->format()).name << "and modifier" << surface->gbmSwapchain->modifier();
+         return surface;
+@@ -504,6 +513,9 @@ std::unique_ptr<EglGbmLayerSurface::Surface> EglGbmLayerSurface::createSurface(c
+         }
+         ret->importSwapchain = std::move(copy->swapchain);
+         renderModifiers = copy->importModifiers;
++    } else if (importMode == MultiGpuImportMode::DisplayBuffer) {
++        renderModifiers.intersect(modifiers);
++        renderModifiers.intersect(linearModifier);
+     } else {
+         renderModifiers.intersect(modifiers);
+     }
+@@ -522,6 +534,10 @@ std::unique_ptr<EglGbmLayerSurface::Surface> EglGbmLayerSurface::createSurface(c
+     };
+     if (importMode == MultiGpuImportMode::None && bufferTarget == BufferTarget::Normal) {
+         ret->gbmSwapchain = EglSwapchain::create(m_gpu->drmDevice()->allocator(), m_eglBackend->openglContextRef(), options);
++    } else if (importMode == MultiGpuImportMode::DisplayBuffer) {
++        options.software = true;
++        options.scanout = true;
++        ret->gbmSwapchain = EglSwapchain::create(m_gpu->drmDevice()->allocator(), m_eglBackend->openglContextRef(), options);
+     } else {
+         ret->gbmSwapchain = EglSwapchain::create(m_eglBackend->renderDevice(), options);
+     }
+diff --git a/src/backends/drm/drm_egl_layer_surface.h b/src/backends/drm/drm_egl_layer_surface.h
+index cbca3bb25b..23727761b9 100644
+--- a/src/backends/drm/drm_egl_layer_surface.h
++++ b/src/backends/drm/drm_egl_layer_surface.h
+@@ -75,6 +75,8 @@ private:
+     enum class MultiGpuImportMode {
+         None,
+         GpuCopy,
++        // render directly into a linear buffer allocated by the display device
++        DisplayBuffer,
+         DumbBuffer,
+     };
+     struct Surface
+diff --git a/src/core/gbmgraphicsbufferallocator.cpp b/src/core/gbmgraphicsbufferallocator.cpp
+index 97140b0a3a..4e5fed1b9b 100644
+--- a/src/core/gbmgraphicsbufferallocator.cpp
++++ b/src/core/gbmgraphicsbufferallocator.cpp
+@@ -121,7 +121,7 @@ GbmGraphicsBufferAllocator::~GbmGraphicsBufferAllocator()
+ 
+ static GraphicsBuffer *allocateDumb(gbm_device *device, dev_t deviceId, const GraphicsBufferOptions &options)
+ {
+-    if (!options.modifiers.empty()) {
++    if (!options.modifiers.empty() && !options.modifiers.contains(DRM_FORMAT_MOD_LINEAR)) {
+         return nullptr;
+     }
+ 

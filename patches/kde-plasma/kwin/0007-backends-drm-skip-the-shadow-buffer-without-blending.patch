@@ -1,0 +1,327 @@
+diff --git a/src/backends/drm/drm_egl_layer.cpp b/src/backends/drm/drm_egl_layer.cpp
+index 9f66814..112f7cd 100644
+--- a/src/backends/drm/drm_egl_layer.cpp
++++ b/src/backends/drm/drm_egl_layer.cpp
+@@ -66,7 +66,9 @@ std::optional<OutputLayerBeginFrameInfo> EglGbmLayer::beginFrame(OutputFrame *fr
+                                     drmOutput()->scale(),
+                                     drmOutput()->colorPowerTradeoff(),
+                                     drmOutput()->needsShadowBuffer(),
+-                                    m_requiredAlphaBits);
++                                    m_requiredAlphaBits,
++                                    m_nextDamagedRegion,
++                                    m_nextUnblendedRegion);
+ }
+ 
+ bool EglGbmLayer::endFrame(const Region &renderedDeviceRegion, const Region &damagedDeviceRegion, OutputFrame *frame)
+diff --git a/src/backends/drm/drm_egl_layer_surface.cpp b/src/backends/drm/drm_egl_layer_surface.cpp
+index 2a6b8db..2141fe9 100644
+--- a/src/backends/drm/drm_egl_layer_surface.cpp
++++ b/src/backends/drm/drm_egl_layer_surface.cpp
+@@ -82,7 +82,8 @@ std::optional<OutputLayerBeginFrameInfo> EglGbmLayerSurface::startRendering(cons
+                                                                             const std::shared_ptr<IccProfile> &iccProfile,
+                                                                             const Colorimetry &wireColor, const TransferFunction::Type &wireTransfer,
+                                                                             double scale, BackendOutput::ColorPowerTradeoff tradeoff,
+-                                                                            bool useShadowBuffer, uint32_t requiredAlphaBits)
++                                                                            bool useShadowBuffer, uint32_t requiredAlphaBits,
++                                                                            const Region &damagedDeviceRegion, const Region &unblendedDeviceRegion)
+ {
+     // The compositor takes the scene's damage before starting a frame, so a frame that never
+     // reached endRendering() lost it.
+@@ -126,6 +127,9 @@ std::optional<OutputLayerBeginFrameInfo> EglGbmLayerSurface::startRendering(cons
+         m_surface->iccProfile = iccProfile;
+         m_surface->wireColor = wireColor;
+         m_surface->wireTransfer = wireTransfer;
++        // night light is applied by the first pass only, so it needs both of them
++        const bool sameColors = !iccProfile && blendingColor->containerColorimetry() == layerBlendingColor->containerColorimetry();
++        m_surface->directColor = sameColors ? blendingColor->withTransferFunction(layerBlendingColor->transferFunction()) : nullptr;
+         if (iccProfile) {
+             if (!m_surface->iccShader) {
+                 m_surface->iccShader = IccShader::create();
+@@ -139,6 +143,20 @@ std::optional<OutputLayerBeginFrameInfo> EglGbmLayerSurface::startRendering(cons
+     }
+ 
+     m_surface->compositingTimeQuery = GLRenderTimeQuery::begin(m_surface->context);
++    if (m_surface->needsShadowBuffer && m_surface->directColor && bufferAgeEnabled) {
++        // The shadow buffer is only there to blend in the right color space. Without
++        // any blending, the content can be rendered with its final encoding right away.
++        const Region repaint = m_surface->damageJournal.accumulate(slot->age(), Region::infinite());
++        const Rect bufferRect(QPoint(), slot->framebuffer()->colorAttachment()->contentTransform().map(m_surface->gbmSwapchain->size()));
++        const Region drawn = (damagedDeviceRegion | repaint) & bufferRect;
++        if ((drawn - unblendedDeviceRegion).isEmpty()) {
++            m_surface->currentShadowSlot.reset();
++            return OutputLayerBeginFrameInfo{
++                .renderTarget = RenderTarget(slot->framebuffer(), m_surface->directColor),
++                .repaint = repaint,
++            };
++        }
++    }
+     if (m_surface->needsShadowBuffer) {
+         if (!m_surface->shadowSwapchain || m_surface->shadowSwapchain->size() != m_surface->gbmSwapchain->size()) {
+             const auto formats = m_eglBackend->eglDisplayObject()->nonExternalOnlySupportedDrmFormats();
+@@ -168,7 +186,7 @@ std::optional<OutputLayerBeginFrameInfo> EglGbmLayerSurface::startRendering(cons
+         m_surface->currentShadowSlot->texture()->setContentTransform(m_surface->currentSlot->framebuffer()->colorAttachment()->contentTransform());
+         return OutputLayerBeginFrameInfo{
+             .renderTarget = RenderTarget(m_surface->currentShadowSlot->framebuffer(), m_surface->blendingColor),
+-            .repaint = bufferAgeEnabled ? m_surface->shadowDamageJournal.accumulate(m_surface->currentShadowSlot->age(), Region::infinite()) : Region::infinite(),
++            .repaint = bufferAgeEnabled ? m_surface->shadowDamageJournal.accumulate(m_surface->currentShadowSlot->age(), Region::infinite()) | m_surface->shadowMissedDamage : Region::infinite(),
+         };
+     } else {
+         m_surface->shadowSwapchain.reset();
+@@ -238,10 +256,11 @@ static GLVertexBuffer *uploadGeometry(const Region &devicePixels, const QSize &f
+ bool EglGbmLayerSurface::endRendering(const Region &damagedDeviceRegion, OutputFrame *frame)
+ {
+     m_renderPending = false;
+-    if (m_surface->needsShadowBuffer) {
++    if (m_surface->currentShadowSlot) {
+         const Region deviceRepaint = damagedDeviceRegion | m_surface->damageJournal.accumulate(m_surface->currentSlot->age(), Region::infinite());
+         m_surface->damageJournal.add(damagedDeviceRegion);
+-        m_surface->shadowDamageJournal.add(damagedDeviceRegion);
++        m_surface->shadowDamageJournal.add(damagedDeviceRegion | m_surface->shadowMissedDamage);
++        m_surface->shadowMissedDamage = Region();
+         const auto mapping = m_surface->currentShadowSlot->framebuffer()->colorAttachment()->contentTransform().combine(OutputTransform::FlipY);
+         const QSize rotatedSize = mapping.map(m_surface->gbmSwapchain->size());
+         const Region repaint = mapping.map(deviceRepaint & Rect(QPoint(), rotatedSize), rotatedSize);
+@@ -272,6 +291,9 @@ bool EglGbmLayerSurface::endRendering(const Region &damagedDeviceRegion, OutputF
+         GLFramebuffer::popFramebuffer();
+     } else {
+         m_surface->damageJournal.add(damagedDeviceRegion);
++        if (m_surface->needsShadowBuffer) {
++            m_surface->shadowMissedDamage |= damagedDeviceRegion;
++        }
+     }
+     if (frame && m_surface->compositingTimeQuery) {
+         m_surface->compositingTimeQuery->end();
+diff --git a/src/backends/drm/drm_egl_layer_surface.h b/src/backends/drm/drm_egl_layer_surface.h
+index 2372776..4f948e5 100644
+--- a/src/backends/drm/drm_egl_layer_surface.h
++++ b/src/backends/drm/drm_egl_layer_surface.h
+@@ -58,7 +58,8 @@ public:
+                                                             const std::shared_ptr<IccProfile> &iccProfile,
+                                                             const Colorimetry &wireColor, const TransferFunction::Type &wireTransfer,
+                                                             double scale, BackendOutput::ColorPowerTradeoff tradeoff,
+-                                                            bool useShadowBuffer, uint32_t requiredAlphaBits);
++                                                            bool useShadowBuffer, uint32_t requiredAlphaBits,
++                                                            const Region &damagedDeviceRegion, const Region &unblendedDeviceRegion);
+     bool endRendering(const Region &damagedDeviceRegion, OutputFrame *frame);
+ 
+     void destroyResources();
+@@ -110,6 +111,11 @@ private:
+         Colorimetry wireColor = Colorimetry::BT709;
+         TransferFunction::Type wireTransfer = TransferFunction::Type::gamma22;
+         DamageJournal shadowDamageJournal;
++        // what changed in frames that skipped the shadow buffer
++        Region shadowMissedDamage;
++        // blendingColor with the encoding of layerBlendingColor, or nullptr if
++        // rendering with it wouldn't give the same result as using the shadow buffer
++        std::shared_ptr<ColorDescription> directColor;
+         BackendOutput::ColorPowerTradeoff tradeoff = BackendOutput::ColorPowerTradeoff::PreferEfficiency;
+ 
+         std::unique_ptr<GLRenderTimeQuery> compositingTimeQuery;
+diff --git a/src/backends/drm/drm_output.cpp b/src/backends/drm/drm_output.cpp
+index 5e8cf94..48a2692 100644
+--- a/src/backends/drm/drm_output.cpp
++++ b/src/backends/drm/drm_output.cpp
+@@ -416,6 +416,10 @@ static QVector3D adaptChannelFactors(const std::shared_ptr<ColorDescription> &or
+ 
+ static std::shared_ptr<ColorDescription> applyNightLight(const std::shared_ptr<ColorDescription> &originalColor, const QVector3D &sRGBchannelFactors)
+ {
++    if (qFuzzyCompare(sRGBchannelFactors, QVector3D(1, 1, 1))) {
++        // avoid rounding errors that make the result compare different
++        return originalColor;
++    }
+     const QVector3D adapted = adaptChannelFactors(originalColor, sRGBchannelFactors);
+     // calculate the white point
+     // this includes the maximum brightness we can do without clipping any color channel as well
+diff --git a/src/compositor.cpp b/src/compositor.cpp
+index 28151db..036ef8f 100644
+--- a/src/compositor.cpp
++++ b/src/compositor.cpp
+@@ -568,6 +568,7 @@ static bool prepareRendering(RenderView *view, LogicalOutput *logicalOutput, Bac
+ 
+ static bool renderLayer(RenderView *view, LogicalOutput *logicalOutput, BackendOutput *backendOutput, const std::shared_ptr<OutputFrame> &frame, const Region &surfaceDamage)
+ {
++    view->layer()->setNextFrameRegions(surfaceDamage, view->unblendedRegion());
+     auto beginInfo = view->layer()->beginFrame(frame.get());
+     if (!beginInfo) {
+         return false;
+diff --git a/src/core/outputlayer.cpp b/src/core/outputlayer.cpp
+index 4c6e719..8f65915 100644
+--- a/src/core/outputlayer.cpp
++++ b/src/core/outputlayer.cpp
+@@ -229,6 +229,12 @@ void OutputLayer::setRequiredAlphaBits(uint32_t bits)
+     m_requiredAlphaBits = bits;
+ }
+ 
++void OutputLayer::setNextFrameRegions(const Region &damagedDeviceRegion, const Region &unblendedDeviceRegion)
++{
++    m_nextDamagedRegion = damagedDeviceRegion;
++    m_nextUnblendedRegion = unblendedDeviceRegion;
++}
++
+ void OutputLayer::setZpos(int zpos)
+ {
+     Q_ASSERT(zpos >= m_minZpos);
+diff --git a/src/core/outputlayer.h b/src/core/outputlayer.h
+index c4ecad8..d8c4c54 100644
+--- a/src/core/outputlayer.h
++++ b/src/core/outputlayer.h
+@@ -96,6 +96,11 @@ public:
+      */
+     virtual bool preparePresentationTest();
+ 
++    /**
++     * Tells the layer what the next frame changes, and where that frame can be drawn without
++     * blending. A layer can use it in beginFrame() to pick a cheaper way to render the frame.
++     */
++    void setNextFrameRegions(const Region &damagedDeviceRegion, const Region &unblendedDeviceRegion);
+     virtual std::optional<OutputLayerBeginFrameInfo> beginFrame(OutputFrame *frame = nullptr) = 0;
+     virtual bool endFrame(const Region &renderedDeviceRegion, const Region &damagedDeviceRegion, OutputFrame *frame) = 0;
+ 
+@@ -178,6 +183,8 @@ protected:
+     QPointer<SurfaceItem> m_scanoutCandidate;
+     QPointer<BackendOutput> m_output;
+     uint32_t m_requiredAlphaBits = 0;
++    Region m_nextDamagedRegion = Region::infinite();
++    Region m_nextUnblendedRegion;
+     bool m_repaintScheduled = false;
+     RenderLoop *m_renderLoop = nullptr;
+     int m_zpos = 0;
+diff --git a/src/scene/scene.cpp b/src/scene/scene.cpp
+index 714dc54..99da181 100644
+--- a/src/scene/scene.cpp
++++ b/src/scene/scene.cpp
+@@ -222,6 +222,21 @@ Region SceneView::collectDamage()
+     return m_scene->collectDamage();
+ }
+ 
++Region SceneView::unblendedRegion() const
++{
++    return m_scene->unblendedRegion();
++}
++
++Region Scene::unblendedRegion() const
++{
++    return Region();
++}
++
++Region RenderView::unblendedRegion() const
++{
++    return Region();
++}
++
+ void SceneView::postPaint()
+ {
+     m_scene->postPaint();
+diff --git a/src/scene/scene.h b/src/scene/scene.h
+index 51f9925..cf7fa49 100644
+--- a/src/scene/scene.h
++++ b/src/scene/scene.h
+@@ -50,6 +50,11 @@ public:
+     virtual qreal scale() const = 0;
+     virtual SurfaceItem *scanoutCandidate() const = 0;
+     virtual Region collectDamage() = 0;
++    /**
++     * @returns the device region in which nothing gets blended with what is below it.
++     * May be smaller than it could be. Only valid between collectDamage() and paint().
++     */
++    virtual Region unblendedRegion() const;
+     virtual void paint(const RenderTarget &renderTarget, const QPoint &deviceOffset, const Region &deviceRegion) = 0;
+     virtual bool shouldRenderItem(Item *item) const;
+     virtual bool shouldRenderHole(Item *item) const;
+@@ -122,6 +127,7 @@ public:
+     SurfaceItem *scanoutCandidate() const override;
+     virtual void prePaint(OutputFrame *frame = nullptr);
+     Region collectDamage() override;
++    Region unblendedRegion() const override;
+     void paint(const RenderTarget &renderTarget, const QPoint &deviceOffset, const Region &deviceRegion) override;
+     void postPaint();
+     double desiredHdrHeadroom() const override;
+@@ -258,6 +264,7 @@ public:
+     virtual QList<Item *> layerCandidates(ssize_t maxTotalCount) const = 0;
+     virtual void prePaint(SceneView *view, OutputFrame *frame = nullptr) = 0;
+     virtual Region collectDamage() = 0;
++    virtual Region unblendedRegion() const;
+     virtual void paint(const RenderTarget &renderTarget, const QPoint &deviceOffset, const Region &deviceRegion) = 0;
+     virtual void postPaint() = 0;
+     virtual void frame(SceneView *delegate, OutputFrame *frame) = 0;
+diff --git a/src/scene/workspacescene.cpp b/src/scene/workspacescene.cpp
+index 2c7d7a3..2f1aef8 100644
+--- a/src/scene/workspacescene.cpp
++++ b/src/scene/workspacescene.cpp
+@@ -702,6 +702,64 @@ Region WorkspaceScene::collectDamage()
+     }
+ }
+ 
++static void addBlendedRegionRecursive(SceneView *view, Item *item, const std::optional<ClipCorner> &parentCorner, bool translucent, Region &covered, Region &blended)
++{
++    if (!item->isVisible()) {
++        return;
++    }
++    translucent |= item->opacity() < 1.0;
++    const std::optional<ClipCorner> corner = calculateClipCorner(item, parentCorner);
++    const auto children = item->sortedChildItems();
++    const auto firstAbove = std::ranges::find_if(children, [](Item *child) {
++        return child->z() >= 0;
++    });
++    for (auto it = children.end(); it != firstAbove;) {
++        addBlendedRegionRecursive(view, *--it, corner, translucent, covered, blended);
++    }
++
++    const bool hole = view->shouldRenderHole(item);
++    if ((hole || view->shouldRenderItem(item)) && !item->rect().isEmpty()) {
++        // items that only group other items don't draw anything
++        const bool draws = typeid(*item) != typeid(Item) && !qobject_cast<WindowItem *>(item);
++        const Rect deviceRect = view->mapToDeviceCoordinatesAligned(item->mapToView(item->rect(), view));
++        Region opaque;
++        if (!translucent && !hole) {
++            const RegionF logical = corner.has_value() ? corner->radius.clip(item->opaque(), corner->box) : item->opaque();
++            for (const RectF &rect : logical.rects()) {
++                opaque |= view->mapToDeviceCoordinates(item->mapToView(rect, view)).rounded() & deviceRect;
++            }
++        }
++        if (draws) {
++            blended |= (Region(deviceRect) - opaque) - covered;
++        }
++        covered |= opaque;
++    }
++
++    for (auto it = firstAbove; it != children.begin();) {
++        addBlendedRegionRecursive(view, *--it, corner, translucent, covered, blended);
++    }
++}
++
++Region WorkspaceScene::unblendedRegion() const
++{
++    // effects can draw anything they want on top of the scene
++    if ((m_paintContext.mask & (PAINT_SCREEN_TRANSFORMED | PAINT_SCREEN_WITH_TRANSFORMED_WINDOWS))
++        || effects->blocksDirectScanout()) {
++        return Region();
++    }
++    Region covered;
++    Region blended;
++    addBlendedRegionRecursive(painted_delegate, m_overlayItem.get(), std::nullopt, false, covered, blended);
++    for (const Phase2Data &paintData : m_paintContext.phase2Data | std::views::reverse) {
++        if (paintData.mask & PAINT_WINDOW_TRANSFORMED) {
++            return Region();
++        }
++        const bool translucent = (paintData.mask & PAINT_WINDOW_TRANSLUCENT) || paintData.item->window()->opacity() < 1.0;
++        addBlendedRegionRecursive(painted_delegate, paintData.item, std::nullopt, translucent, covered, blended);
++    }
++    return Region(painted_delegate->deviceRect()) - blended;
++}
++
+ void WorkspaceScene::postPaint()
+ {
+     effects->postPaintScreen();
+diff --git a/src/scene/workspacescene.h b/src/scene/workspacescene.h
+index 21d56df..7c42457 100644
+--- a/src/scene/workspacescene.h
++++ b/src/scene/workspacescene.h
+@@ -50,6 +50,7 @@ public:
+     QList<Item *> layerCandidates(ssize_t maxTotalCount) const override;
+     void prePaint(SceneView *delegate, OutputFrame *frame) override;
+     Region collectDamage() override;
++    Region unblendedRegion() const override;
+     void postPaint() override;
+     void paint(const RenderTarget &renderTarget, const QPoint &deviceOffset, const Region &deviceRegion) override;
+     void frame(SceneView *delegate, OutputFrame *frame) override;
