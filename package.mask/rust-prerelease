@@ -1,0 +1,8 @@
+
+# No pre-release rust toolchains
+=dev-lang/rust-*_alpha*
+=dev-lang/rust-*_beta*
+=dev-lang/rust-*_rc*
+=dev-lang/rust-bin-*_alpha*
+=dev-lang/rust-bin-*_beta*
+=dev-lang/rust-bin-*_rc*
